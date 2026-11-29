@@ -36,7 +36,7 @@ use smallvec::{SmallVec, smallvec};
 
 use super::dag::{InteractionKind, SabreDAG};
 use super::heuristic::{BasicHeuristic, DecayHeuristic, Heuristic, SetScaling, WaitTimeHeuristic};
-use super::layer::Layers;
+use super::layer::{Layer, Layers};
 use super::vec_map::VecMap;
 use crate::TranspilerError;
 use crate::neighbors::Neighbors;
@@ -604,6 +604,68 @@ fn satisfy_successor_edges(
     }
 }
 
+/// Whether neither qubit of a gate is active in the layer.
+#[inline]
+fn is_free(layer: &Layer, qubits: [VirtualQubit; 2]) -> bool {
+    layer.node_of(qubits[0]).is_none() && layer.node_of(qubits[1]).is_none()
+}
+
+/// Put an unroutable two-qubit node whose predecessors are all routed into the front layer.  The
+/// commutation-aware [SabreDAG] can have several such nodes on one qubit; of a node and a front-layer
+/// node it collides with on one qubit, the one whose qubits are closer takes the front place.  The
+/// other waits in `deferred` under both of its qubits (and joins the first lookahead layer if it fits
+/// there) until it becomes routable or the colliding nodes leave the front.
+fn place_in_front(
+    problem: RoutingProblem,
+    layers: &mut Layers,
+    layout: &NLayout,
+    deferred: &mut [Vec<NodeIndex>],
+    node: NodeIndex,
+    qubits: [VirtualQubit; 2],
+) {
+    let front = layers.front();
+    match (front.node_of(qubits[0]), front.node_of(qubits[1])) {
+        (None, None) => {
+            layers.insert(0, node, qubits, layout);
+            return;
+        }
+        (Some(other), None) | (None, Some(other)) => {
+            // A closer node takes the front place of the one it collides with on one qubit.
+            let InteractionKind::TwoQ(other_qubits) = problem.sabre.dag[other].kind else {
+                panic!("only two-qubit nodes are in the front layer");
+            };
+            let dist = |q: [VirtualQubit; 2]| {
+                problem.target.distance[[layout[q[0]].index(), layout[q[1]].index()]]
+            };
+            if dist(qubits) < dist(other_qubits) {
+                layers.remove(other, layout);
+                layers.insert(0, node, qubits, layout);
+                defer(layers, layout, deferred, other, other_qubits);
+                return;
+            }
+        }
+        (Some(_), Some(_)) => (),
+    }
+    defer(layers, layout, deferred, node, qubits);
+}
+
+/// Put a ready two-qubit node that has a front-layer node on at least one of its qubits into the
+/// deferred lists of both its qubits.
+fn defer(
+    layers: &mut Layers,
+    layout: &NLayout,
+    deferred: &mut [Vec<NodeIndex>],
+    node: NodeIndex,
+    qubits: [VirtualQubit; 2],
+) {
+    for q in qubits {
+        deferred[q.index()].push(node);
+    }
+    if layers.num_layers().get() > 1 && is_free(&layers.layers()[1], qubits) {
+        layers.insert(1, node, qubits, layout);
+    }
+}
+
 /// Long-term internal state of the Sabre routing algorithm.
 ///
 /// This includes all the scratch space and tracking that we use over the course of many swap
@@ -659,6 +721,11 @@ struct State {
     /// `01`, a uniformly random half of the trials without `merge_on`; always off in the layout
     /// search.
     wait_alt: bool,
+    /// For each virtual qubit, the deferred nodes on it (see [place_in_front]).
+    deferred: Box<[Vec<NodeIndex>]>,
+    /// Virtual qubits of front-layer nodes routed in the current update, whose deferred nodes may
+    /// now enter the front layer.
+    freed: Vec<VirtualQubit>,
     rng: Pcg64Mcg,
     seed: u64,
 }
@@ -700,6 +767,7 @@ impl State {
         // in a layer, it must already have been in the following layer.
         let mut visit = VecDeque::new();
         let mut predecessors = vec![VecMap::from(vec![0; problem.sabre.dag.node_count()])];
+        let mut deferred: Box<[Vec<NodeIndex>]> = vec![Vec::new(); num_qubits as usize].into();
 
         // First, this is the general structure of the graph before we start doing anything.
         for edge in problem.sabre.dag.edge_references() {
@@ -726,7 +794,9 @@ impl State {
                     &mut predecessors[0],
                     |satisfied| visit.push_back(satisfied),
                 ),
-                Err(qubits) => layers.insert(0, node, qubits, &layout),
+                Err(qubits) => {
+                    place_in_front(problem, &mut layers, &layout, &mut deferred, node, qubits)
+                }
             }
         }
 
@@ -738,7 +808,20 @@ impl State {
                 .last()
                 .expect("we always have at least the front layer")
                 .clone();
-            for (node, _) in layers.layers()[num_layer as usize - 1].iter_gates() {
+            let mut previous: Vec<NodeIndex> = layers.layers()[num_layer as usize - 1]
+                .iter_gates()
+                .map(|(node, _)| node)
+                .collect();
+            if num_layer == 1 {
+                // Deferred nodes are in the front layer as far as the lookahead is concerned.
+                let mut seen = HashSet::new();
+                for &node in deferred.iter().flatten() {
+                    if seen.insert(node) && !previous.contains(&node) {
+                        previous.push(node);
+                    }
+                }
+            }
+            for node in previous {
                 satisfy_successor_edges(
                     node,
                     problem.sabre,
@@ -757,7 +840,9 @@ impl State {
                         );
                     }
                     InteractionKind::TwoQ(qubits) => {
-                        layers.insert(num_layer, node, *qubits, &layout)
+                        if is_free(&layers.layers()[num_layer as usize], *qubits) {
+                            layers.insert(num_layer, node, *qubits, &layout)
+                        }
                     }
                 }
             }
@@ -780,6 +865,8 @@ impl State {
             merge_runs: Vec::new(),
             merge_on,
             wait_alt,
+            deferred,
+            freed: Vec::new(),
             rng,
             seed,
         };
@@ -835,6 +922,34 @@ impl State {
             )
     }
 
+    /// Collect the deferred nodes on this qubit that are routable with the current layout.
+    fn routable_deferred_on_qubit(
+        &self,
+        problem: RoutingProblem,
+        qubit: PhysicalQubit,
+        out: &mut Vec<NodeIndex>,
+    ) {
+        for &node in &self.deferred[self.layout[qubit].index()] {
+            if let InteractionKind::TwoQ([a, b]) = problem.sabre.dag[node].kind
+                && problem
+                    .target
+                    .neighbors
+                    .contains_edge(self.layout[a], self.layout[b])
+                && !out.contains(&node)
+            {
+                out.push(node);
+            }
+        }
+    }
+
+    /// Take a node out of the deferred lists (and the lookahead layer, if it is there).
+    fn undefer(&mut self, node: NodeIndex, qubits: [VirtualQubit; 2]) {
+        for q in qubits {
+            self.deferred[q.index()].retain(|n| *n != node);
+        }
+        self.layers.remove(node, &self.layout);
+    }
+
     /// Update the topological frontiers of each layer caused by the given front-layer nodes
     /// becoming routable.
     ///
@@ -846,6 +961,7 @@ impl State {
         problem: RoutingProblem<'a>,
         order: &mut Order<'a>,
         nodes: &[NodeIndex],
+        deferred_nodes: &[NodeIndex],
         mut initial_swaps: Option<&[[PhysicalQubit; 2]]>,
     ) {
         // The delta-updates to layers only works if we know that we're starting the update from a
@@ -857,6 +973,33 @@ impl State {
                 Some(0),
                 "only nodes in the front layer can begin a routing update",
             );
+            if let InteractionKind::TwoQ(qubits) = problem.sabre.dag[node].kind {
+                self.freed.extend(qubits);
+            }
+            try_route(
+                node,
+                &mut initial_swaps,
+                problem,
+                order,
+                &self.layout,
+                &mut self.ready,
+                &mut self.pair_run,
+                self.merge_on,
+                self.seed,
+            )
+            .expect("incoming nodes must be routable");
+            satisfy_successor_edges(
+                node,
+                problem.sabre,
+                &mut self.predecessors[0],
+                |satisfied| self.visit.push_back(satisfied),
+            )
+        }
+        for &node in deferred_nodes {
+            let InteractionKind::TwoQ(qubits) = problem.sabre.dag[node].kind else {
+                panic!("only two-qubit nodes are deferred");
+            };
+            self.undefer(node, qubits);
             try_route(
                 node,
                 &mut initial_swaps,
@@ -877,33 +1020,101 @@ impl State {
             )
         }
         let sabre_dag = &problem.sabre.dag;
-        while let Some(node) = self.visit.pop_front() {
-            if self.layers.num_layers().get() > 1
-                && let InteractionKind::TwoQ(_) = &sabre_dag[node].kind
-            {
-                self.layers.remove(node, &self.layout);
-                self.reached_previous_layer.push(node);
-            }
-            match try_route(
-                node,
-                &mut initial_swaps,
-                problem,
-                order,
-                &self.layout,
-                &mut self.ready,
-                &mut self.pair_run,
-                self.merge_on,
-                self.seed,
-            ) {
-                Ok(()) => satisfy_successor_edges(
-                    node,
-                    problem.sabre,
-                    &mut self.predecessors[0],
-                    |satisfied| self.visit.push_back(satisfied),
-                ),
-                Err(qubits) => {
-                    self.layers.insert(0, node, qubits, &self.layout);
+        loop {
+            while let Some(node) = self.visit.pop_front() {
+                if self.layers.num_layers().get() > 1
+                    && let InteractionKind::TwoQ(_) = &sabre_dag[node].kind
+                {
+                    self.layers.remove(node, &self.layout);
+                    self.reached_previous_layer.push(node);
                 }
+                match try_route(
+                    node,
+                    &mut initial_swaps,
+                    problem,
+                    order,
+                    &self.layout,
+                    &mut self.ready,
+                    &mut self.pair_run,
+                    self.merge_on,
+                    self.seed,
+                ) {
+                    Ok(()) => satisfy_successor_edges(
+                        node,
+                        problem.sabre,
+                        &mut self.predecessors[0],
+                        |satisfied| self.visit.push_back(satisfied),
+                    ),
+                    Err(qubits) => place_in_front(
+                        problem,
+                        &mut self.layers,
+                        &self.layout,
+                        &mut self.deferred,
+                        node,
+                        qubits,
+                    ),
+                }
+            }
+            let Some(q) = self.freed.pop() else {
+                // A deferred node can be left with no front node to wait for (its blocker was
+                // displaced); once the front layer is empty, nothing else would release it.
+                if self.layers.front().is_empty()
+                    && let Some(q) = self.deferred.iter().position(|d| !d.is_empty())
+                {
+                    self.freed.push(VirtualQubit(q as u32));
+                    continue;
+                }
+                break;
+            };
+            // The deferred nodes on a qubit that left the front layer: route them if they are
+            // routable, then move the closest one that fits into the front layer.
+            let mut i = 0;
+            let mut closest: Option<(f64, NodeIndex, [VirtualQubit; 2])> = None;
+            while i < self.deferred[q.index()].len() {
+                let node = self.deferred[q.index()][i];
+                let InteractionKind::TwoQ(qubits) = sabre_dag[node].kind else {
+                    panic!("only two-qubit nodes are deferred");
+                };
+                if problem
+                    .target
+                    .neighbors
+                    .contains_edge(self.layout[qubits[0]], self.layout[qubits[1]])
+                {
+                    self.undefer(node, qubits);
+                    try_route(
+                        node,
+                        &mut initial_swaps,
+                        problem,
+                        order,
+                        &self.layout,
+                        &mut self.ready,
+                        &mut self.pair_run,
+                        self.merge_on,
+                        self.seed,
+                    )
+                    .expect("checked routable");
+                    satisfy_successor_edges(
+                        node,
+                        problem.sabre,
+                        &mut self.predecessors[0],
+                        |satisfied| self.visit.push_back(satisfied),
+                    );
+                } else {
+                    if is_free(self.layers.front(), qubits) {
+                        let d = problem.target.distance[[
+                            self.layout[qubits[0]].index(),
+                            self.layout[qubits[1]].index(),
+                        ]];
+                        if closest.is_none_or(|(best, _, _)| d < best) {
+                            closest = Some((d, node, qubits));
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            if let Some((_, node, qubits)) = closest {
+                self.undefer(node, qubits);
+                self.layers.insert(0, node, qubits, &self.layout);
             }
         }
 
@@ -936,7 +1147,9 @@ impl State {
                         });
                     }
                     InteractionKind::TwoQ(qubits) => {
-                        self.layers.insert(num_layer, node, *qubits, &self.layout);
+                        if is_free(&self.layers.layers()[num_layer as usize], *qubits) {
+                            self.layers.insert(num_layer, node, *qubits, &self.layout);
+                        }
                         if num_layer < self.layers.num_layers().get() - 1 {
                             self.reached_previous_layer.push(node);
                         }
@@ -1381,9 +1594,17 @@ pub fn swap_map_trial<'a>(
     initial_layout: &NLayout,
     seed: u64,
 ) -> RoutingResult<'a> {
+    let sabre: &'a SabreDAG = problem.sabre;
+    // A thirty-second, not a quarter: where nearly every gate commutes (Trotterized diagonal terms), a
+    // commuting trial's front layer is nearly full and the trial costs several plain ones.
+    let problem = match sabre.commuting.as_deref() {
+        Some(commuting) if (seed >> 57) & 31 == 31 => problem.with_sabre(commuting),
+        _ => problem,
+    };
     let (mut state, mut order) = State::begin(problem, initial_layout.clone(), seed);
 
     let mut routable_nodes = Vec::<NodeIndex>::with_capacity(2);
+    let mut routable_deferred = Vec::<NodeIndex>::new();
     let mut num_search_steps = 0;
     let mut current_swaps: Vec<[PhysicalQubit; 2]> = Vec::new();
     // The front layer only becomes empty when all nodes have been routed.  At each iteration of
@@ -1394,7 +1615,10 @@ pub fn swap_map_trial<'a>(
         state.pair_run_undo.clear();
         // Swap-mapping loop.  This is the main part of the algorithm, which we repeat until we
         // either successfully route a node, or exceed the maximum number of attempts.
-        while routable_nodes.is_empty() && current_swaps.len() <= problem.heuristic.attempt_limit {
+        while routable_nodes.is_empty()
+            && routable_deferred.is_empty()
+            && current_swaps.len() <= problem.heuristic.attempt_limit
+        {
             let best_swap = state.choose_best_swap(problem);
             state.apply_swap(best_swap);
             state.update_ready_times_on_swap(problem, best_swap);
@@ -1408,6 +1632,9 @@ pub fn swap_map_trial<'a>(
             if let Some(node) = state.routable_node_on_qubit(problem, best_swap[0]) {
                 routable_nodes.push(node);
             }
+            for q in best_swap {
+                state.routable_deferred_on_qubit(problem, q, &mut routable_deferred);
+            }
             if let Some(DecayHeuristic { increment, reset }) = problem.heuristic.decay {
                 num_search_steps += 1;
                 if num_search_steps >= reset {
@@ -1419,7 +1646,7 @@ pub fn swap_map_trial<'a>(
                 }
             }
         }
-        if routable_nodes.is_empty() {
+        if routable_nodes.is_empty() && routable_deferred.is_empty() {
             // If we exceeded the max number of heuristic-chosen swaps without making progress,
             // unwind to the last progress point and greedily swap to bring a node together.
             // Efficiency doesn't matter much; this path never gets taken unless we're unlucky.
@@ -1436,12 +1663,19 @@ pub fn swap_map_trial<'a>(
             let force_routed = state.force_enable_closest_node(problem, &mut current_swaps);
             routable_nodes.extend(force_routed);
         }
-        state.update_route(problem, &mut order, &routable_nodes, Some(&current_swaps));
+        state.update_route(
+            problem,
+            &mut order,
+            &routable_nodes,
+            &routable_deferred,
+            Some(&current_swaps),
+        );
 
         if problem.heuristic.decay.is_some() {
             state.decay.fill(1.);
         }
         routable_nodes.clear();
+        routable_deferred.clear();
     }
     RoutingResult {
         problem,
