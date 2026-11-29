@@ -301,6 +301,17 @@ class SabreLayout(TransformationPass):
                 # sweep over 0.003-0.1 on the bpc evolve profile (bonus in every trial); kept unchanged
                 # when restricted to routing.
                 .with_swap_merge(0.01)
+                # In the routing trials whose seed's two highest bits are 01 (a random half of the
+                # trials without the swap-merge bonus, a quarter of all, never in the layout
+                # search), scale the wait weight by 4 and cap each swap's wait term at 0.5 above
+                # the smallest among the candidates: 4x makes one swap of waiting (3 * 0.002)
+                # outweigh a unit of lookahead distance (0.5 / num_qubits) on large devices, and
+                # 0.5 < 1 keeps it below a unit of front-layer distance.  Scales 2x and 4x in half
+                # the trials and 4x in this quarter were compared on the bpc evolve profile; the
+                # quarter keeps most of the half's gain at less than half its extra routing work.
+                # The trial selection keeps these trials only where their estimated routed cost is
+                # lower.
+                .with_wait_alt(4.0, 0.5)
             )
         sabre_start = time.perf_counter()
         # If `skip_routing`, then `out_dag` and `final` are meaningless but well-typed.

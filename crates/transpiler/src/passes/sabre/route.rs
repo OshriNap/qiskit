@@ -456,7 +456,7 @@ fn try_route<'a>(
     order: &mut Order<'a>,
     layout: &NLayout,
     ready: &mut VecMap<PhysicalQubit, u32>,
-    pair_run: &mut VecMap<PhysicalQubit, Option<(PhysicalQubit, u32)>>,
+    pair_run: &mut VecMap<PhysicalQubit, PairRun>,
     merge_on: bool,
     seed: u64,
 ) -> Result<(), [VirtualQubit; 2]> {
@@ -468,7 +468,7 @@ fn try_route<'a>(
             let qargs = problem.dag.get_qargs(inst.qubits);
             if qargs.len() > 1 {
                 for q in qargs {
-                    pair_run[VirtualQubit::new(q.0).to_phys(layout)] = None;
+                    pair_run[VirtualQubit::new(q.0).to_phys(layout)] = PairRun::NONE;
                 }
             }
         }
@@ -490,14 +490,20 @@ fn try_route<'a>(
                 ready[physical_b] = t;
             }
             if merge_on {
-                let cost = match (pair_run[physical_a], pair_run[physical_b]) {
-                    (Some((pa, ca)), Some((pb, _))) if pa == physical_b && pb == physical_a => {
-                        (ca + node.cost_2q).min(MAX_PAIR_RUN_COST)
-                    }
-                    _ => node.cost_2q.min(MAX_PAIR_RUN_COST),
+                let (run_a, run_b) = (pair_run[physical_a], pair_run[physical_b]);
+                let cost = if run_a.partner == physical_b && run_b.partner == physical_a {
+                    (run_a.cost + node.cost_2q).min(MAX_PAIR_RUN_COST)
+                } else {
+                    node.cost_2q.min(MAX_PAIR_RUN_COST)
                 };
-                pair_run[physical_a] = Some((physical_b, cost));
-                pair_run[physical_b] = Some((physical_a, cost));
+                pair_run[physical_a] = PairRun {
+                    partner: physical_b,
+                    cost,
+                };
+                pair_run[physical_b] = PairRun {
+                    partner: physical_a,
+                    cost,
+                };
             }
             RoutedItemKind::Simple
         }
@@ -636,15 +642,23 @@ struct State {
     /// last on it, if nothing else has touched the qubit since.  A swap on a pair whose two qubits
     /// point at each other directly follows that run, and the optimization stage merges the two.
     /// Only maintained when the swap-merge heuristic is enabled.
-    pair_run: VecMap<PhysicalQubit, Option<(PhysicalQubit, u32)>>,
+    pair_run: VecMap<PhysicalQubit, PairRun>,
     /// Old `pair_run` values of qubits touched by swaps since the last routed node (as
     /// `ready_undo`).
-    pair_run_undo: Vec<(PhysicalQubit, Option<(PhysicalQubit, u32)>)>,
+    pair_run_undo: Vec<(PhysicalQubit, PairRun)>,
+    /// Reusable storage for the candidate swaps (index in `swap_scores`) that directly follow a
+    /// pair run on the same qubits, with the run's estimated native cost.
+    merge_runs: Vec<(usize, u32)>,
     /// Whether this trial scores swaps with the swap-merge bonus: on in the routing trials whose
     /// seed has its top bit set, a uniformly random half (see [Heuristic::with_swap_merge]), so
     /// that the trial selection decides where the bonus helps; always off in the layout search's
     /// passes over the interaction-only DAG.
     merge_on: bool,
+    /// Whether this trial scores waits with the alternative wait-time term (see
+    /// [Heuristic::with_wait_alt]): on in the routing trials whose seed's two highest bits are
+    /// `01`, a uniformly random half of the trials without `merge_on`; always off in the layout
+    /// search.
+    wait_alt: bool,
     rng: Pcg64Mcg,
     seed: u64,
 }
@@ -658,11 +672,14 @@ impl State {
         let mut order = Order::for_problem(problem);
         let num_qubits: u32 = problem.target.num_qubits().try_into().unwrap();
         let mut ready = vec![0; num_qubits as usize].into();
-        let mut pair_run = vec![None; num_qubits as usize].into();
+        let mut pair_run = vec![PairRun::NONE; num_qubits as usize].into();
         let rng = Pcg64Mcg::seed_from_u64(seed);
         let merge_on = problem.heuristic.swap_merge.is_some()
             && !problem.sabre.interactions_only
             && seed >> 63 == 1;
+        let wait_alt = problem.heuristic.wait_alt.is_some()
+            && !problem.sabre.interactions_only
+            && seed >> 62 == 1;
         let num_layers = 1 + problem
             .heuristic
             .lookahead
@@ -760,7 +777,9 @@ impl State {
             ready_undo: Vec::new(),
             pair_run,
             pair_run_undo: Vec::new(),
+            merge_runs: Vec::new(),
             merge_on,
+            wait_alt,
             rng,
             seed,
         };
@@ -774,7 +793,7 @@ impl State {
         if self.merge_on {
             for q in swap {
                 self.pair_run_undo.push((q, self.pair_run[q]));
-                self.pair_run[q] = None;
+                self.pair_run[q] = PairRun::NONE;
             }
         }
         let Some(WaitTimeHeuristic { swap_cost, .. }) = problem.heuristic.wait_time else {
@@ -1001,11 +1020,28 @@ impl State {
         // swap if it involves at least one active qubit (i.e. it must affect the "basic"
         // heuristic), and if it involves two active qubits, we choose the `swap[0] < swap[1]` form
         // to make a canonical choice.
+        //
+        // With the swap-merge bonus on, also list the candidates on a pair whose two qubits point
+        // at each other in `pair_run` (the only ones the bonus changes), found from either qubit.
         self.swap_scores.clear();
+        self.merge_runs.clear();
+        let merge = problem.heuristic.swap_merge.is_some() && self.merge_on;
         for phys in self.layers.front().iter_active(&self.layout) {
+            let start = self.swap_scores.len();
             for &neighbor in problem.target.neighbors[phys].iter() {
                 if neighbor > phys || !self.layers.front().is_active(neighbor) {
                     self.swap_scores.push(([phys, neighbor], 0.0));
+                }
+            }
+            if merge {
+                let last = self.pair_run[phys];
+                if last.partner != PairRun::NONE.partner
+                    && self.pair_run[last.partner].partner == phys
+                    && let Some(offset) = self.swap_scores[start..]
+                        .iter()
+                        .position(|(swap, _)| swap[1] == last.partner)
+                {
+                    self.merge_runs.push((start + offset, last.cost));
                 }
             }
         }
@@ -1062,22 +1098,33 @@ impl State {
 
         if let Some(WaitTimeHeuristic { weight, .. }) = problem.heuristic.wait_time {
             // Each swap also pays for the time it waits before both its wires are free.
-            for (swap, score) in self.swap_scores.iter_mut() {
-                *score += weight * f64::from(self.ready[swap[0]].max(self.ready[swap[1]]));
+            if let Some((scale, cap)) = problem.heuristic.wait_alt
+                && self.wait_alt
+            {
+                let ready = &self.ready;
+                let weight = weight * scale;
+                let floor = self
+                    .swap_scores
+                    .iter()
+                    .map(|(swap, _)| ready[swap[0]].max(ready[swap[1]]))
+                    .min()
+                    .unwrap_or(0);
+                let limit = weight * f64::from(floor) + cap;
+                for (swap, score) in self.swap_scores.iter_mut() {
+                    *score += (weight * f64::from(ready[swap[0]].max(ready[swap[1]]))).min(limit);
+                }
+            } else {
+                for (swap, score) in self.swap_scores.iter_mut() {
+                    *score += weight * f64::from(self.ready[swap[0]].max(self.ready[swap[1]]));
+                }
             }
         }
 
         if let Some(weight) = problem.heuristic.swap_merge
             && self.merge_on
         {
-            for (swap, score) in self.swap_scores.iter_mut() {
-                let [a, b] = *swap;
-                if let (Some((pa, ca)), Some((pb, _))) = (self.pair_run[a], self.pair_run[b])
-                    && pa == b
-                    && pb == a
-                {
-                    *score -= weight * f64::from(merge_saving(ca));
-                }
+            for &(index, run_cost) in self.merge_runs.iter() {
+                self.swap_scores[index].1 -= weight * f64::from(merge_saving(run_cost));
             }
         }
 
@@ -1225,86 +1272,107 @@ fn trial_score(result: &RoutingResult) -> f64 {
 /// classical wires are ignored.
 fn routed_native_estimate(result: &RoutingResult) -> (u32, u64) {
     let num_qubits = result.initial_layout.num_qubits();
-    let mut ready = vec![0u32; num_qubits];
-    // Per physical qubit: the partner, start time and cost of the pair run that ends on it.
-    let mut pair_runs: Vec<Option<(u32, u32, u32)>> = vec![None; num_qubits];
+    let mut qubits = vec![ReplayQubit::default(); num_qubits];
     let mut count = 0u64;
     let mut layout = result.initial_layout.clone();
-    let mut push_pair = |ready: &mut [u32],
-                         pair_runs: &mut [Option<(u32, u32, u32)>],
-                         a: PhysicalQubit,
-                         b: PhysicalQubit,
-                         cost: u32| {
+    let mut push_pair = |qubits: &mut [ReplayQubit], a: PhysicalQubit, b: PhysicalQubit, cost: u32| {
         let (a, b) = (a.index(), b.index());
-        let (start, cost) = match (pair_runs[a], pair_runs[b]) {
-            (Some((pa, sa, ca)), Some((pb, sb, _)))
-                if pa as usize == b && pb as usize == a && sa == sb =>
-            {
-                let total = (ca + cost).min(MAX_PAIR_RUN_COST);
-                count += u64::from(total - ca);
-                (sa, total)
-            }
-            _ => {
+        let (qa, qb) = (qubits[a], qubits[b]);
+        let (start, cost) =
+            if qa.partner as usize == b && qb.partner as usize == a && qa.start == qb.start {
+                let total = (qa.cost + cost).min(MAX_PAIR_RUN_COST);
+                count += u64::from(total - qa.cost);
+                (qa.start, total)
+            } else {
                 let cost = cost.min(MAX_PAIR_RUN_COST);
                 count += u64::from(cost);
-                (ready[a].max(ready[b]), cost)
-            }
+                (qa.ready.max(qb.ready), cost)
+            };
+        qubits[a] = ReplayQubit {
+            ready: start + cost,
+            partner: b as u32,
+            start,
+            cost,
         };
-        ready[a] = start + cost;
-        ready[b] = start + cost;
-        pair_runs[a] = Some((b as u32, start, cost));
-        pair_runs[b] = Some((a as u32, start, cost));
+        qubits[b] = ReplayQubit {
+            ready: start + cost,
+            partner: a as u32,
+            start,
+            cost,
+        };
     };
+    let sabre = result.problem.sabre;
     for item in &result.order.order {
         for swap in item.initial_swaps() {
-            push_pair(
-                &mut ready,
-                &mut pair_runs,
-                swap[0],
-                swap[1],
-                SWAP_NATIVE_COST,
-            );
+            push_pair(&mut qubits, swap[0], swap[1], SWAP_NATIVE_COST);
             layout.swap_physical(swap[0], swap[1]);
         }
-        let node = &result.problem.sabre.dag[item.node];
-        match &node.kind {
-            InteractionKind::TwoQ([a, b]) => {
-                push_pair(
-                    &mut ready,
-                    &mut pair_runs,
-                    a.to_phys(&layout),
-                    b.to_phys(&layout),
-                    node.cost_2q,
-                );
-            }
-            InteractionKind::Synchronize | InteractionKind::ControlFlow(_) => {
-                let Some(head) = node.indices.first() else {
-                    continue;
-                };
-                let NodeType::Operation(inst) = &result.problem.dag[*head] else {
-                    continue;
-                };
-                let qargs = result.problem.dag.get_qargs(inst.qubits);
-                let phys = |q: &Qubit| VirtualQubit(q.0).to_phys(&layout).index();
-                let level = qargs.iter().map(|q| ready[phys(q)]).max().unwrap_or(0);
-                for q in qargs {
-                    ready[phys(q)] = level;
-                    pair_runs[phys(q)] = None;
-                }
-            }
+        if let Some(([a, b], cost)) = sabre.two_q[item.node.index()] {
+            push_pair(&mut qubits, a.to_phys(&layout), b.to_phys(&layout), cost);
+            continue;
+        }
+        // A `Synchronize` or `ControlFlow` node.
+        let Some(head) = sabre.dag[item.node].indices.first() else {
+            continue;
+        };
+        let NodeType::Operation(inst) = &result.problem.dag[*head] else {
+            continue;
+        };
+        let qargs = result.problem.dag.get_qargs(inst.qubits);
+        let phys = |q: &Qubit| VirtualQubit(q.0).to_phys(&layout).index();
+        let level = qargs.iter().map(|q| qubits[phys(q)].ready).max().unwrap_or(0);
+        for q in qargs {
+            qubits[phys(q)] = ReplayQubit {
+                ready: level,
+                ..ReplayQubit::default()
+            };
         }
     }
     for swap in &result.order.final_swaps {
-        push_pair(
-            &mut ready,
-            &mut pair_runs,
-            swap[0],
-            swap[1],
-            SWAP_NATIVE_COST,
-        );
+        push_pair(&mut qubits, swap[0], swap[1], SWAP_NATIVE_COST);
     }
     drop(push_pair);
-    (ready.into_iter().max().unwrap_or(0), count)
+    (qubits.iter().map(|q| q.ready).max().unwrap_or(0), count)
+}
+
+/// The pair run that ends on a physical qubit (see `State::pair_run`): its partner, or
+/// [PairRun::NONE]'s if none does, and its estimated native cost.
+#[derive(Clone, Copy)]
+struct PairRun {
+    partner: PhysicalQubit,
+    cost: u32,
+}
+impl PairRun {
+    /// No physical qubit has this partner index, so a pair-run test against it always fails.
+    const NONE: Self = Self {
+        partner: PhysicalQubit(u32::MAX),
+        cost: 0,
+    };
+}
+
+/// The replay state of a physical qubit in [routed_native_estimate]: the time it is ready, and the
+/// pair run that ends on it (partner, start time, cost), with `partner` [ReplayQubit::NO_RUN] if
+/// none does.  Kept together so a replayed pair touches one entry per qubit.
+#[derive(Clone, Copy)]
+struct ReplayQubit {
+    ready: u32,
+    partner: u32,
+    start: u32,
+    cost: u32,
+}
+impl ReplayQubit {
+    /// No physical qubit has this index, so a pair-run test against it always fails.
+    const NO_RUN: u32 = u32::MAX;
+}
+impl Default for ReplayQubit {
+    fn default() -> Self {
+        Self {
+            ready: 0,
+            partner: Self::NO_RUN,
+            start: 0,
+            cost: 0,
+        }
+    }
 }
 
 /// Run a single trial of the Sabre routing algorithm.

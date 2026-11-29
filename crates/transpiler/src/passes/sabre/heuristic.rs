@@ -233,6 +233,7 @@ impl Heuristic {
             attempt_limit: attempt_limit.unwrap_or(usize::MAX),
             trial_weights: None,
             swap_merge: None,
+            wait_alt: None,
         }
     }
 }
@@ -262,6 +263,9 @@ pub struct Heuristic {
     /// Score reduction per native two-qubit gate saved when a candidate swap directly follows a
     /// routed two-qubit run on the same physical pair; see [Heuristic::with_swap_merge].
     pub swap_merge: Option<f64>,
+    /// `(scale, cap)` of the alternative wait-time term used in a random quarter of the routing
+    /// trials; see [Heuristic::with_wait_alt].
+    pub wait_alt: Option<(f64, f64)>,
 }
 
 #[pymethods]
@@ -280,7 +284,7 @@ impl Heuristic {
     ///     best_epsilon (float): the floating-point epsilon to use when comparing scores to find
     ///         the best value.
     #[new]
-    #[pyo3(signature = (basic=None, lookahead=None, decay=None, wait_time=None, attempt_limit=1000, best_epsilon=1e-10, trial_weights=None, swap_merge=None))]
+    #[pyo3(signature = (basic=None, lookahead=None, decay=None, wait_time=None, attempt_limit=1000, best_epsilon=1e-10, trial_weights=None, swap_merge=None, wait_alt=None))]
     fn py_new(
         basic: Option<BasicHeuristic>,
         lookahead: Option<LookaheadHeuristic>,
@@ -290,10 +294,12 @@ impl Heuristic {
         best_epsilon: f64,
         trial_weights: Option<(f64, f64, f64)>,
         swap_merge: Option<f64>,
+        wait_alt: Option<(f64, f64)>,
     ) -> Self {
         Self {
             trial_weights,
             swap_merge,
+            wait_alt,
             ..Self::new(
                 basic,
                 lookahead,
@@ -315,6 +321,7 @@ impl Heuristic {
             self.best_epsilon,
             self.trial_weights,
             self.swap_merge,
+            self.wait_alt,
         )
             .into_py_any(py)
     }
@@ -393,8 +400,23 @@ impl Heuristic {
         }
     }
 
+    /// In the routing trials whose seed's two highest bits are `01` (a uniformly random half of
+    /// the trials without the swap-merge bonus, a quarter of all), multiply the wait-time weight by ``scale`` and
+    /// cap each candidate swap's wait term at ``cap`` above the smallest wait term among the
+    /// candidates, so these trials favour swaps on idle wires more strongly, but never by as much
+    /// as one unit of front-layer distance when ``cap < 1``.  Never applied in the layout search's
+    /// passes over the interaction-only DAG; the routing-trial selection keeps such a trial only
+    /// where its estimated routed cost is lower.  The choice takes no draw from a trial's own
+    /// random stream, so the other trials route exactly as they would without this setting.
+    pub fn with_wait_alt(&self, scale: f64, cap: f64) -> Self {
+        Self {
+            wait_alt: Some((scale, cap)),
+            ..self.clone()
+        }
+    }
+
     pub fn __repr__(&self, py: Python) -> PyResult<Py<PyAny>> {
-        let fmt = "Heuristic(basic={!r}, lookahead={!r}, decay={!r}, wait_time={!r}, attempt_limit={!r}, best_epsilon={!r}, trial_weights={!r}, swap_merge={!r})";
+        let fmt = "Heuristic(basic={!r}, lookahead={!r}, decay={!r}, wait_time={!r}, attempt_limit={!r}, best_epsilon={!r}, trial_weights={!r}, swap_merge={!r}, wait_alt={!r})";
         PyString::new(py, fmt)
             .call_method1(
                 "format",
@@ -407,6 +429,7 @@ impl Heuristic {
                     self.best_epsilon,
                     self.trial_weights,
                     self.swap_merge,
+                    self.wait_alt,
                 ),
             )?
             .into_py_any(py)

@@ -144,6 +144,19 @@ pub struct SabreDAG {
     pub first_layer: Vec<NodeIndex>,
     /// Whether this is the interaction-only reduction used by the layout search.
     pub interactions_only: bool,
+    /// Per node of `dag`, in index order: the qubits and [SabreNode::cost_2q] of a
+    /// [InteractionKind::TwoQ] node, `None` for the other kinds.  A compact copy of what the replay
+    /// of a routed result reads for every routed node.
+    pub two_q: Vec<Option<([VirtualQubit; 2], u32)>>,
+}
+
+fn two_q_table(dag: &DiGraph<SabreNode, ()>) -> Vec<Option<([VirtualQubit; 2], u32)>> {
+    dag.node_weights()
+        .map(|node| match node.kind {
+            InteractionKind::TwoQ(qubits) => Some((qubits, node.cost_2q)),
+            _ => None,
+        })
+        .collect()
 }
 
 impl SabreDAG {
@@ -249,6 +262,7 @@ impl SabreDAG {
         }
         Ok(SabreDAG {
             initial,
+            two_q: two_q_table(&sabre),
             dag: sabre,
             first_layer,
             interactions_only: false,
@@ -284,6 +298,7 @@ impl SabreDAG {
         }
         Self {
             initial: vec![],
+            two_q: two_q_table(&dag),
             dag,
             first_layer: self.first_layer.clone(),
             interactions_only: true,
