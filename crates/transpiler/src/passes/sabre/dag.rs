@@ -142,6 +142,8 @@ pub struct SabreDAG {
     /// search (unless they're already routable with the chosen layout or control-flow ops).  These
     /// are indices into the [dag] field.
     pub first_layer: Vec<NodeIndex>,
+    /// Whether this is the interaction-only reduction used by the layout search.
+    pub interactions_only: bool,
 }
 
 impl SabreDAG {
@@ -249,6 +251,7 @@ impl SabreDAG {
             initial,
             dag: sabre,
             first_layer,
+            interactions_only: false,
         })
     }
 
@@ -283,6 +286,7 @@ impl SabreDAG {
             initial: vec![],
             dag,
             first_layer: self.first_layer.clone(),
+            interactions_only: true,
         }
     }
 

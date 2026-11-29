@@ -295,6 +295,12 @@ class SabreLayout(TransformationPass):
                 # estimated native 2q count) (swap count weight 0); the count weight was chosen
                 # by a sweep on the bpc evolve profile (0.5 and depth alone raised the count).
                 .with_trial_weights(1.0, 1.0, 0.0)
+                # Lower a candidate swap's score by 0.01 per native 2q gate it saves by merging with the
+                # run just routed on its pair (in the routing trials whose seed has its top bit set, a
+                # random half, never in the layout search).  0.01 tied with 0.005 for the best D2 in a
+                # sweep over 0.003-0.1 on the bpc evolve profile (bonus in every trial); kept unchanged
+                # when restricted to routing.
+                .with_swap_merge(0.01)
             )
         sabre_start = time.perf_counter()
         # If `skip_routing`, then `out_dag` and `final` are meaningless but well-typed.

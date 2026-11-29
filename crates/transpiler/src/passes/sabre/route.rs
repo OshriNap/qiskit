@@ -456,9 +456,23 @@ fn try_route<'a>(
     order: &mut Order<'a>,
     layout: &NLayout,
     ready: &mut VecMap<PhysicalQubit, u32>,
+    pair_run: &mut VecMap<PhysicalQubit, Option<(PhysicalQubit, u32)>>,
+    merge_on: bool,
     seed: u64,
 ) -> Result<(), [VirtualQubit; 2]> {
     let node = &problem.sabre.dag[node_id];
+    if merge_on {
+        if let InteractionKind::Synchronize | InteractionKind::ControlFlow(_) = &node.kind
+            && let Some(NodeType::Operation(inst)) = node.indices.first().map(|i| &problem.dag[*i])
+        {
+            let qargs = problem.dag.get_qargs(inst.qubits);
+            if qargs.len() > 1 {
+                for q in qargs {
+                    pair_run[VirtualQubit::new(q.0).to_phys(layout)] = None;
+                }
+            }
+        }
+    }
     let kind = match &node.kind {
         InteractionKind::Synchronize => RoutedItemKind::Simple,
         InteractionKind::TwoQ([a, b]) => {
@@ -474,6 +488,16 @@ fn try_route<'a>(
                 let t = ready[physical_a].max(ready[physical_b]) + 1;
                 ready[physical_a] = t;
                 ready[physical_b] = t;
+            }
+            if merge_on {
+                let cost = match (pair_run[physical_a], pair_run[physical_b]) {
+                    (Some((pa, ca)), Some((pb, _))) if pa == physical_b && pb == physical_a => {
+                        (ca + node.cost_2q).min(MAX_PAIR_RUN_COST)
+                    }
+                    _ => node.cost_2q.min(MAX_PAIR_RUN_COST),
+                };
+                pair_run[physical_a] = Some((physical_b, cost));
+                pair_run[physical_b] = Some((physical_a, cost));
             }
             RoutedItemKind::Simple
         }
@@ -608,6 +632,19 @@ struct State {
     /// unwind them.  A stack (pop in reverse; qubits can repeat) beats snapshotting `ready` every
     /// node.  Lives here rather than with `current_swaps` so we reuse the allocation.
     ready_undo: Vec<(PhysicalQubit, u32)>,
+    /// For each physical qubit, the partner and estimated native cost of the two-qubit run routed
+    /// last on it, if nothing else has touched the qubit since.  A swap on a pair whose two qubits
+    /// point at each other directly follows that run, and the optimization stage merges the two.
+    /// Only maintained when the swap-merge heuristic is enabled.
+    pair_run: VecMap<PhysicalQubit, Option<(PhysicalQubit, u32)>>,
+    /// Old `pair_run` values of qubits touched by swaps since the last routed node (as
+    /// `ready_undo`).
+    pair_run_undo: Vec<(PhysicalQubit, Option<(PhysicalQubit, u32)>)>,
+    /// Whether this trial scores swaps with the swap-merge bonus: on in the routing trials whose
+    /// seed has its top bit set, a uniformly random half (see [Heuristic::with_swap_merge]), so
+    /// that the trial selection decides where the bonus helps; always off in the layout search's
+    /// passes over the interaction-only DAG.
+    merge_on: bool,
     rng: Pcg64Mcg,
     seed: u64,
 }
@@ -621,6 +658,11 @@ impl State {
         let mut order = Order::for_problem(problem);
         let num_qubits: u32 = problem.target.num_qubits().try_into().unwrap();
         let mut ready = vec![0; num_qubits as usize].into();
+        let mut pair_run = vec![None; num_qubits as usize].into();
+        let rng = Pcg64Mcg::seed_from_u64(seed);
+        let merge_on = problem.heuristic.swap_merge.is_some()
+            && !problem.sabre.interactions_only
+            && seed >> 63 == 1;
         let num_layers = 1 + problem
             .heuristic
             .lookahead
@@ -651,7 +693,15 @@ impl State {
         visit.extend(problem.sabre.first_layer.iter().copied());
         while let Some(node) = visit.pop_front() {
             match try_route(
-                node, &mut None, problem, &mut order, &layout, &mut ready, seed,
+                node,
+                &mut None,
+                problem,
+                &mut order,
+                &layout,
+                &mut ready,
+                &mut pair_run,
+                merge_on,
+                seed,
             ) {
                 Ok(()) => satisfy_successor_edges(
                     node,
@@ -708,7 +758,10 @@ impl State {
             best_swaps: Vec::new(),
             ready,
             ready_undo: Vec::new(),
-            rng: Pcg64Mcg::seed_from_u64(seed),
+            pair_run,
+            pair_run_undo: Vec::new(),
+            merge_on,
+            rng,
             seed,
         };
         (state, order)
@@ -718,6 +771,12 @@ impl State {
     /// no-op unless the wait-time heuristic is enabled.
     #[inline]
     fn update_ready_times_on_swap(&mut self, problem: RoutingProblem, swap: [PhysicalQubit; 2]) {
+        if self.merge_on {
+            for q in swap {
+                self.pair_run_undo.push((q, self.pair_run[q]));
+                self.pair_run[q] = None;
+            }
+        }
         let Some(WaitTimeHeuristic { swap_cost, .. }) = problem.heuristic.wait_time else {
             return;
         };
@@ -786,6 +845,8 @@ impl State {
                 order,
                 &self.layout,
                 &mut self.ready,
+                &mut self.pair_run,
+                self.merge_on,
                 self.seed,
             )
             .expect("incoming nodes must be routable");
@@ -811,6 +872,8 @@ impl State {
                 order,
                 &self.layout,
                 &mut self.ready,
+                &mut self.pair_run,
+                self.merge_on,
                 self.seed,
             ) {
                 Ok(()) => satisfy_successor_edges(
@@ -962,7 +1025,9 @@ impl State {
                     }
                 }
             };
-            absolute_score += weight * front.total_score(&self.layout, dist);
+            if problem.heuristic.decay.is_some() {
+                absolute_score += weight * front.total_score(&self.layout, dist);
+            }
             for (swap, score) in self.swap_scores.iter_mut() {
                 *score += weight * front.score(*swap, dist);
             }
@@ -980,7 +1045,9 @@ impl State {
                         }
                     }
                 };
-                absolute_score += weight * layer.total_score(&self.layout, dist);
+                if problem.heuristic.decay.is_some() {
+                    absolute_score += weight * layer.total_score(&self.layout, dist);
+                }
                 for (swap, score) in self.swap_scores.iter_mut() {
                     *score += weight * layer.score(*swap, dist);
                 }
@@ -997,6 +1064,20 @@ impl State {
             // Each swap also pays for the time it waits before both its wires are free.
             for (swap, score) in self.swap_scores.iter_mut() {
                 *score += weight * f64::from(self.ready[swap[0]].max(self.ready[swap[1]]));
+            }
+        }
+
+        if let Some(weight) = problem.heuristic.swap_merge
+            && self.merge_on
+        {
+            for (swap, score) in self.swap_scores.iter_mut() {
+                let [a, b] = *swap;
+                if let (Some((pa, ca)), Some((pb, _))) = (self.pair_run[a], self.pair_run[b])
+                    && pa == b
+                    && pb == a
+                {
+                    *score -= weight * f64::from(merge_saving(ca));
+                }
             }
         }
 
@@ -1106,6 +1187,13 @@ pub fn swap_map<'a>(
     .min_by(|(a, _), (b, _)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
     .map(|(_, result)| result)
     .expect("must have at least one trial")
+}
+
+/// Estimated native two-qubit gates saved when a swap merges into a preceding run of estimated
+/// native cost `run_cost` on the same pair: the run and the swap separately cost `run_cost + 3`,
+/// the merged block at most [MAX_PAIR_RUN_COST].
+fn merge_saving(run_cost: u32) -> u32 {
+    run_cost.min(MAX_PAIR_RUN_COST)
 }
 
 /// Native two-qubit cost of an inserted swap (three CX/CZ).
@@ -1234,6 +1322,7 @@ pub fn swap_map_trial<'a>(
     while !state.layers.front().is_empty() {
         let mut current_swaps: Vec<[PhysicalQubit; 2]> = Vec::new();
         state.ready_undo.clear();
+        state.pair_run_undo.clear();
         // Swap-mapping loop.  This is the main part of the algorithm, which we repeat until we
         // either successfully route a node, or exceed the maximum number of attempts.
         while routable_nodes.is_empty() && current_swaps.len() <= problem.heuristic.attempt_limit {
@@ -1271,6 +1360,9 @@ pub fn swap_map_trial<'a>(
                 .for_each(|swap| state.apply_swap(swap));
             while let Some((q, t)) = state.ready_undo.pop() {
                 state.ready[q] = t;
+            }
+            while let Some((q, old)) = state.pair_run_undo.pop() {
+                state.pair_run[q] = old;
             }
             let force_routed = state.force_enable_closest_node(problem, &mut current_swaps);
             routable_nodes.extend(force_routed);

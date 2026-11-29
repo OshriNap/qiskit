@@ -232,6 +232,7 @@ impl Heuristic {
             best_epsilon,
             attempt_limit: attempt_limit.unwrap_or(usize::MAX),
             trial_weights: None,
+            swap_merge: None,
         }
     }
 }
@@ -258,6 +259,9 @@ pub struct Heuristic {
     /// Weights `(depth, count, swaps)` of the routing-trial selection score; see
     /// [Heuristic::with_trial_weights].  `None` selects the trial with the fewest swaps.
     pub trial_weights: Option<(f64, f64, f64)>,
+    /// Score reduction per native two-qubit gate saved when a candidate swap directly follows a
+    /// routed two-qubit run on the same physical pair; see [Heuristic::with_swap_merge].
+    pub swap_merge: Option<f64>,
 }
 
 #[pymethods]
@@ -276,7 +280,7 @@ impl Heuristic {
     ///     best_epsilon (float): the floating-point epsilon to use when comparing scores to find
     ///         the best value.
     #[new]
-    #[pyo3(signature = (basic=None, lookahead=None, decay=None, wait_time=None, attempt_limit=1000, best_epsilon=1e-10, trial_weights=None))]
+    #[pyo3(signature = (basic=None, lookahead=None, decay=None, wait_time=None, attempt_limit=1000, best_epsilon=1e-10, trial_weights=None, swap_merge=None))]
     fn py_new(
         basic: Option<BasicHeuristic>,
         lookahead: Option<LookaheadHeuristic>,
@@ -285,9 +289,11 @@ impl Heuristic {
         attempt_limit: Option<usize>,
         best_epsilon: f64,
         trial_weights: Option<(f64, f64, f64)>,
+        swap_merge: Option<f64>,
     ) -> Self {
         Self {
             trial_weights,
+            swap_merge,
             ..Self::new(
                 basic,
                 lookahead,
@@ -308,6 +314,7 @@ impl Heuristic {
             self.attempt_limit,
             self.best_epsilon,
             self.trial_weights,
+            self.swap_merge,
         )
             .into_py_any(py)
     }
@@ -369,8 +376,25 @@ impl Heuristic {
         }
     }
 
+    /// Reduce the score of a candidate swap by ``weight`` per native two-qubit gate it is expected
+    /// to save by merging with the two-qubit run that was routed last on the same physical pair
+    /// (the optimization stage resynthesises such a block to at most three native gates).
+    ///
+    /// The bonus is never applied in the layout search's passes over the interaction-only DAG, so
+    /// it does not move the layout.  It is applied in a random half of the routing trials (those
+    /// whose seed, a uniform draw of the trial-seed generator, has its top bit set), so the
+    /// routing-trial selection, which compares estimated native cost, keeps it only where the
+    /// routed result is better.  The choice takes no draw from a trial's own random stream, so the
+    /// trials without the bonus route exactly as they would with no bonus configured.
+    pub fn with_swap_merge(&self, weight: f64) -> Self {
+        Self {
+            swap_merge: Some(weight),
+            ..self.clone()
+        }
+    }
+
     pub fn __repr__(&self, py: Python) -> PyResult<Py<PyAny>> {
-        let fmt = "Heuristic(basic={!r}, lookahead={!r}, decay={!r}, wait_time={!r}, attempt_limit={!r}, best_epsilon={!r}, trial_weights={!r})";
+        let fmt = "Heuristic(basic={!r}, lookahead={!r}, decay={!r}, wait_time={!r}, attempt_limit={!r}, best_epsilon={!r}, trial_weights={!r}, swap_merge={!r})";
         PyString::new(py, fmt)
             .call_method1(
                 "format",
@@ -382,6 +406,7 @@ impl Heuristic {
                     self.attempt_limit,
                     self.best_epsilon,
                     self.trial_weights,
+                    self.swap_merge,
                 ),
             )?
             .into_py_any(py)
