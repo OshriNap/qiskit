@@ -451,7 +451,7 @@ impl<'a> RoutingProblem<'a> {
 /// Returns `Ok` if the node was routed, and `Err` with the unroutable 2q pair if not.
 fn try_route<'a>(
     node_id: NodeIndex,
-    initial_swaps: &mut Option<Vec<[PhysicalQubit; 2]>>,
+    initial_swaps: &mut Option<&[[PhysicalQubit; 2]]>,
     problem: RoutingProblem<'a>,
     order: &mut Order<'a>,
     layout: &NLayout,
@@ -541,7 +541,7 @@ fn try_route<'a>(
         }
     };
     order.order.push(RoutedItem {
-        initial_swaps: initial_swaps.take().map(Vec::into_boxed_slice),
+        initial_swaps: initial_swaps.take().map(Box::from),
         node: node_id,
         kind,
     });
@@ -846,7 +846,7 @@ impl State {
         problem: RoutingProblem<'a>,
         order: &mut Order<'a>,
         nodes: &[NodeIndex],
-        mut initial_swaps: Option<Vec<[PhysicalQubit; 2]>>,
+        mut initial_swaps: Option<&[[PhysicalQubit; 2]]>,
     ) {
         // The delta-updates to layers only works if we know that we're starting the update from a
         // set of nodes that are in the front layer, and the rest of the layer structure is already
@@ -1385,10 +1385,11 @@ pub fn swap_map_trial<'a>(
 
     let mut routable_nodes = Vec::<NodeIndex>::with_capacity(2);
     let mut num_search_steps = 0;
+    let mut current_swaps: Vec<[PhysicalQubit; 2]> = Vec::new();
     // The front layer only becomes empty when all nodes have been routed.  At each iteration of
     // this loop, we route either one or two gates.
     while !state.layers.front().is_empty() {
-        let mut current_swaps: Vec<[PhysicalQubit; 2]> = Vec::new();
+        current_swaps.clear();
         state.ready_undo.clear();
         state.pair_run_undo.clear();
         // Swap-mapping loop.  This is the main part of the algorithm, which we repeat until we
@@ -1435,7 +1436,7 @@ pub fn swap_map_trial<'a>(
             let force_routed = state.force_enable_closest_node(problem, &mut current_swaps);
             routable_nodes.extend(force_routed);
         }
-        state.update_route(problem, &mut order, &routable_nodes, Some(current_swaps));
+        state.update_route(problem, &mut order, &routable_nodes, Some(&current_swaps));
 
         if problem.heuristic.decay.is_some() {
             state.decay.fill(1.);
