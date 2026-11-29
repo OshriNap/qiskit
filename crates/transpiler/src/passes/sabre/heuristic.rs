@@ -215,6 +215,27 @@ impl WaitTimeHeuristic {
     }
 }
 
+impl Heuristic {
+    pub fn new(
+        basic: Option<BasicHeuristic>,
+        lookahead: Option<LookaheadHeuristic>,
+        decay: Option<DecayHeuristic>,
+        wait_time: Option<WaitTimeHeuristic>,
+        attempt_limit: Option<usize>,
+        best_epsilon: f64,
+    ) -> Self {
+        Self {
+            basic,
+            lookahead,
+            decay,
+            wait_time,
+            best_epsilon,
+            attempt_limit: attempt_limit.unwrap_or(usize::MAX),
+            trial_weights: None,
+        }
+    }
+}
+
 /// A complete description of the heuristic that Sabre will use.  See the individual elements for a
 /// greater description.
 ///
@@ -234,6 +255,9 @@ pub struct Heuristic {
     pub wait_time: Option<WaitTimeHeuristic>,
     pub best_epsilon: f64,
     pub attempt_limit: usize,
+    /// Weights `(depth, count, swaps)` of the routing-trial selection score; see
+    /// [Heuristic::with_trial_weights].  `None` selects the trial with the fewest swaps.
+    pub trial_weights: Option<(f64, f64, f64)>,
 }
 
 #[pymethods]
@@ -252,22 +276,26 @@ impl Heuristic {
     ///     best_epsilon (float): the floating-point epsilon to use when comparing scores to find
     ///         the best value.
     #[new]
-    #[pyo3(signature = (basic=None, lookahead=None, decay=None, wait_time=None, attempt_limit=1000, best_epsilon=1e-10))]
-    pub fn new(
+    #[pyo3(signature = (basic=None, lookahead=None, decay=None, wait_time=None, attempt_limit=1000, best_epsilon=1e-10, trial_weights=None))]
+    fn py_new(
         basic: Option<BasicHeuristic>,
         lookahead: Option<LookaheadHeuristic>,
         decay: Option<DecayHeuristic>,
         wait_time: Option<WaitTimeHeuristic>,
         attempt_limit: Option<usize>,
         best_epsilon: f64,
+        trial_weights: Option<(f64, f64, f64)>,
     ) -> Self {
         Self {
-            basic,
-            lookahead,
-            decay,
-            wait_time,
-            best_epsilon,
-            attempt_limit: attempt_limit.unwrap_or(usize::MAX),
+            trial_weights,
+            ..Self::new(
+                basic,
+                lookahead,
+                decay,
+                wait_time,
+                attempt_limit,
+                best_epsilon,
+            )
         }
     }
 
@@ -279,6 +307,7 @@ impl Heuristic {
             self.wait_time,
             self.attempt_limit,
             self.best_epsilon,
+            self.trial_weights,
         )
             .into_py_any(py)
     }
@@ -327,8 +356,21 @@ impl Heuristic {
         }
     }
 
+    /// Choose among the routing trials by the score ``depth * ln(1 + D) + count * ln(1 + N) +
+    /// swaps * S`` (lowest wins, ties to the earliest trial), where ``D`` and ``N`` are the
+    /// estimated native two-qubit depth and count of the routed circuit (a swap costs 3, a routed
+    /// gate its estimated native count, and consecutive operations on the same pair, such as a
+    /// gate and the swap after it, merge into at most 3) and ``S`` is the number of inserted
+    /// swaps.  Without this, the trial with the fewest swaps wins.
+    pub fn with_trial_weights(&self, depth: f64, count: f64, swaps: f64) -> Self {
+        Self {
+            trial_weights: Some((depth, count, swaps)),
+            ..self.clone()
+        }
+    }
+
     pub fn __repr__(&self, py: Python) -> PyResult<Py<PyAny>> {
-        let fmt = "Heuristic(basic={!r}, lookahead={!r}, decay={!r}, wait_time={!r}, attempt_limit={!r}, best_epsilon={!r})";
+        let fmt = "Heuristic(basic={!r}, lookahead={!r}, decay={!r}, wait_time={!r}, attempt_limit={!r}, best_epsilon={!r}, trial_weights={!r})";
         PyString::new(py, fmt)
             .call_method1(
                 "format",
@@ -339,6 +381,7 @@ impl Heuristic {
                     self.wait_time,
                     self.attempt_limit,
                     self.best_epsilon,
+                    self.trial_weights,
                 ),
             )?
             .into_py_any(py)

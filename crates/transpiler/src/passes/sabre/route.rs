@@ -1102,9 +1102,121 @@ pub fn swap_map<'a>(
     )
     .map(|seed| swap_map_trial(problem, initial_layout, seed))
     .enumerate()
-    .min_by_key(|(index, result)| (result.order.swap_count(), *index))
+    .map(|(index, result)| ((trial_score(&result), index), result))
+    .min_by(|(a, _), (b, _)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
     .map(|(_, result)| result)
     .expect("must have at least one trial")
+}
+
+/// Native two-qubit cost of an inserted swap (three CX/CZ).
+const SWAP_NATIVE_COST: u32 = 3;
+/// Most native two-qubit gates a run of operations on one qubit pair needs once the optimization
+/// stage's two-qubit peephole pass has resynthesised it: any two-qubit unitary takes at most 3.
+const MAX_PAIR_RUN_COST: u32 = 3;
+
+/// The routing-trial selection score of a result: lower is better.  With no
+/// [Heuristic::trial_weights], this is the swap count.
+fn trial_score(result: &RoutingResult) -> f64 {
+    let swaps = result.order.swap_count() as f64;
+    let Some((depth_weight, count_weight, swap_weight)) = result.problem.heuristic.trial_weights
+    else {
+        return swaps;
+    };
+    let (depth, count) = routed_native_estimate(result);
+    depth_weight * (1.0 + depth as f64).ln()
+        + count_weight * (1.0 + count as f64).ln()
+        + swap_weight * swaps
+}
+
+/// Estimate the native two-qubit depth and count of the top level of a routed result, by
+/// replaying its order on the physical qubits.  A routed two-qubit node costs the estimated native
+/// count of the gates it contracts (`SabreNode::cost_2q`), a swap [SWAP_NATIVE_COST];
+/// consecutive operations on the same physical pair (most often a gate and the swap after it)
+/// form one pair run, which costs at most [MAX_PAIR_RUN_COST].
+/// Other multi-qubit nodes synchronise their qubits and break runs.  One-qubit operations and
+/// classical wires are ignored.
+fn routed_native_estimate(result: &RoutingResult) -> (u32, u64) {
+    let num_qubits = result.initial_layout.num_qubits();
+    let mut ready = vec![0u32; num_qubits];
+    // Per physical qubit: the partner, start time and cost of the pair run that ends on it.
+    let mut pair_runs: Vec<Option<(u32, u32, u32)>> = vec![None; num_qubits];
+    let mut count = 0u64;
+    let mut layout = result.initial_layout.clone();
+    let mut push_pair = |ready: &mut [u32],
+                         pair_runs: &mut [Option<(u32, u32, u32)>],
+                         a: PhysicalQubit,
+                         b: PhysicalQubit,
+                         cost: u32| {
+        let (a, b) = (a.index(), b.index());
+        let (start, cost) = match (pair_runs[a], pair_runs[b]) {
+            (Some((pa, sa, ca)), Some((pb, sb, _)))
+                if pa as usize == b && pb as usize == a && sa == sb =>
+            {
+                let total = (ca + cost).min(MAX_PAIR_RUN_COST);
+                count += u64::from(total - ca);
+                (sa, total)
+            }
+            _ => {
+                let cost = cost.min(MAX_PAIR_RUN_COST);
+                count += u64::from(cost);
+                (ready[a].max(ready[b]), cost)
+            }
+        };
+        ready[a] = start + cost;
+        ready[b] = start + cost;
+        pair_runs[a] = Some((b as u32, start, cost));
+        pair_runs[b] = Some((a as u32, start, cost));
+    };
+    for item in &result.order.order {
+        for swap in item.initial_swaps() {
+            push_pair(
+                &mut ready,
+                &mut pair_runs,
+                swap[0],
+                swap[1],
+                SWAP_NATIVE_COST,
+            );
+            layout.swap_physical(swap[0], swap[1]);
+        }
+        let node = &result.problem.sabre.dag[item.node];
+        match &node.kind {
+            InteractionKind::TwoQ([a, b]) => {
+                push_pair(
+                    &mut ready,
+                    &mut pair_runs,
+                    a.to_phys(&layout),
+                    b.to_phys(&layout),
+                    node.cost_2q,
+                );
+            }
+            InteractionKind::Synchronize | InteractionKind::ControlFlow(_) => {
+                let Some(head) = node.indices.first() else {
+                    continue;
+                };
+                let NodeType::Operation(inst) = &result.problem.dag[*head] else {
+                    continue;
+                };
+                let qargs = result.problem.dag.get_qargs(inst.qubits);
+                let phys = |q: &Qubit| VirtualQubit(q.0).to_phys(&layout).index();
+                let level = qargs.iter().map(|q| ready[phys(q)]).max().unwrap_or(0);
+                for q in qargs {
+                    ready[phys(q)] = level;
+                    pair_runs[phys(q)] = None;
+                }
+            }
+        }
+    }
+    for swap in &result.order.final_swaps {
+        push_pair(
+            &mut ready,
+            &mut pair_runs,
+            swap[0],
+            swap[1],
+            SWAP_NATIVE_COST,
+        );
+    }
+    drop(push_pair);
+    (ready.into_iter().max().unwrap_or(0), count)
 }
 
 /// Run a single trial of the Sabre routing algorithm.

@@ -291,6 +291,10 @@ class SabreLayout(TransformationPass):
                 .with_basic(1.0, SetScaling.Constant)
                 .with_lookahead([0.5 / self.target.num_qubits], SetScaling.Constant)
                 .with_wait_time(0.0005)
+                # Pick each routing trial by ln(1 + estimated native 2q depth) + 1.0 * ln(1 +
+                # estimated native 2q count) (swap count weight 0); the count weight was chosen
+                # by a sweep on the bpc evolve profile (0.5 and depth alone raised the count).
+                .with_trial_weights(1.0, 1.0, 0.0)
             )
         sabre_start = time.perf_counter()
         # If `skip_routing`, then `out_dag` and `final` are meaningless but well-typed.

@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use qiskit_circuit::dag_circuit::{DAGCircuit, NodeType, Wire};
 use qiskit_circuit::operations::ControlFlowView;
-use qiskit_circuit::operations::Operation;
+use qiskit_circuit::operations::{Operation, StandardGate};
 use qiskit_circuit::packed_instruction::PackedOperation;
 use qiskit_circuit::{Qubit, VirtualQubit};
 
@@ -75,13 +75,37 @@ pub struct SabreNode {
     /// node as a whole is routable.
     pub indices: Vec<NodeIndex>,
     pub kind: InteractionKind,
+    /// Estimated native two-qubit gate count of the two-qubit operations this node routes (the
+    /// sum of [native_2q_cost] over a contracted run of gates on the same pair; zero for other
+    /// kinds).
+    pub cost_2q: u32,
 }
 impl SabreNode {
-    fn new(initial: NodeIndex, kind: InteractionKind) -> Self {
+    fn new(initial: NodeIndex, kind: InteractionKind, cost_2q: u32) -> Self {
         Self {
             indices: vec![initial],
             kind,
+            cost_2q,
         }
+    }
+}
+
+/// Estimated native (CX/CZ-equivalent) gate count of a two-qubit operation before optimization:
+/// 1 for the controlled-Pauli family, 3 for a swap, 2 for the other standard gates (controlled
+/// rotations and phases, two-axis interactions), and 3 for anything without a standard
+/// definition, typically a general two-qubit unitary from block consolidation, which needs 3.
+fn native_2q_cost(op: &PackedOperation) -> u32 {
+    match op.try_standard_gate() {
+        Some(
+            StandardGate::CX
+            | StandardGate::CY
+            | StandardGate::CZ
+            | StandardGate::CH
+            | StandardGate::ECR,
+        ) => 1,
+        Some(StandardGate::Swap) => 3,
+        Some(_) => 2,
+        None => 3,
     }
 }
 
@@ -163,13 +187,17 @@ impl SabreDAG {
             } else {
                 InteractionKind::from_op(&inst.op, dag.get_qargs(inst.qubits))?
             };
+            let cost_2q = match kind {
+                InteractionKind::TwoQ(_) => native_2q_cost(&inst.op),
+                _ => 0,
+            };
             match predecessors(dag_node, &wire_pos) {
                 Predecessors::AllUnmapped => match kind {
                     InteractionKind::Synchronize => {
                         initial.push(dag_node);
                     }
                     kind => {
-                        let sabre_node = sabre.add_node(SabreNode::new(dag_node, kind));
+                        let sabre_node = sabre.add_node(SabreNode::new(dag_node, kind, cost_2q));
                         first_layer.push(sabre_node);
                         for edge in dag.dag().edges_directed(dag_node, Direction::Incoming) {
                             wire_pos.insert(*edge.weight(), sabre_node);
@@ -182,7 +210,7 @@ impl SabreDAG {
                     // satisfied). In that case, _technically_ we could fold it onto the single
                     // constraining predecessor, but failing to do that doesn't cause correctness
                     // issues, makes the logic easier, and will have next-to-no performance cost.
-                    let sabre_node = sabre.add_node(SabreNode::new(dag_node, kind));
+                    let sabre_node = sabre.add_node(SabreNode::new(dag_node, kind, cost_2q));
                     for edge in dag.dag().edges_directed(dag_node, Direction::Incoming) {
                         if let Some(parent) = wire_pos.insert(*edge.weight(), sabre_node) {
                             sabre.add_edge(parent, sabre_node, ());
@@ -197,13 +225,17 @@ impl SabreDAG {
                         // A "synchronise" that only has one predecessor isn't actually imposing any
                         // synchronisation.  If a 2q gate depends only on another 2q gate, they've
                         // got to be the same qubits, and therefore it's automatically routable.
-                        (_, InteractionKind::Synchronize)
-                        | (InteractionKind::TwoQ(_), InteractionKind::TwoQ(_)) => {
+                        (_, InteractionKind::Synchronize) => {
                             prev.indices.push(dag_node);
+                        }
+                        (InteractionKind::TwoQ(_), InteractionKind::TwoQ(_)) => {
+                            prev.indices.push(dag_node);
+                            prev.cost_2q += cost_2q;
                         }
                         // Otherwise we need the router to evaluate it.
                         (_, kind) => {
-                            let sabre_node = sabre.add_node(SabreNode::new(dag_node, kind));
+                            let sabre_node =
+                                sabre.add_node(SabreNode::new(dag_node, kind, cost_2q));
                             sabre.add_edge(prev_sabre_node, sabre_node, ());
                             for edge in dag.dag().edges_directed(dag_node, Direction::Incoming) {
                                 wire_pos.insert(*edge.weight(), sabre_node);
@@ -241,6 +273,7 @@ impl SabreDAG {
             dag.add_node(SabreNode {
                 indices: vec![],
                 kind,
+                cost_2q: node.cost_2q,
             });
         }
         for edge in self.dag.edge_references() {
