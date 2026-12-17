@@ -14,28 +14,11 @@
 
 import math
 from collections import defaultdict
-from itertools import groupby, pairwise
+from itertools import chain, groupby, pairwise
 
 import numpy as np
 from qiskit.circuit import ParameterExpression, QuantumCircuit
-from qiskit.circuit.library import (
-    CXGate,
-    HGate,
-    PauliEvolutionGate,
-    PhaseGate,
-    RXGate,
-    RZGate,
-    SdgGate,
-    SGate,
-    SXdgGate,
-    SXGate,
-    U1Gate,
-    U2Gate,
-    U3Gate,
-    XGate,
-    YGate,
-    ZGate,
-)
+from qiskit.circuit.library import PauliEvolutionGate
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.quantum_info import SparsePauliOp
 from qiskit.synthesis import LieTrotter, synth_pauli_network_mcts
@@ -43,37 +26,28 @@ from qiskit.synthesis import LieTrotter, synth_pauli_network_mcts
 from qiskit.transpiler import TransformationPass
 
 _HALF = math.pi / 2
-_CLIFFORDS = {
-    CXGate: "cx",
-    HGate: "h",
-    YGate: "y",
-    XGate: "x",
-    ZGate: "z",
-    SGate: "s",
-    SdgGate: "sdg",
-    SXGate: "sx",
-    SXdgGate: "sxdg",
-}
+_CLIFFORDS = {"cx", "h", "y", "x", "z", "s", "sdg", "sx", "sxdg"}
 _INVERSE = {"s": "sdg", "sdg": "s", "sx": "sxdg", "sxdg": "sx", "rx+": "rx-", "rx-": "rx+"}
 
 
-def _kind(op):
-    # A custom gate with a familiar name, an open control, or a label is a boundary.
-    cls = op.base_class
-    if op.label is not None or (cls is CXGate and op.ctrl_state != 1):
+def _kind(item):
+    # Qiskit excludes custom gates and open controls from standard instructions.
+    if not item.is_standard_gate() or item.label is not None:
         return None
-    if cls in _CLIFFORDS:
-        return _CLIFFORDS[cls]
-    if cls not in (RZGate, U1Gate, PhaseGate, U2Gate, U3Gate, RXGate):
+    kind = item.name
+    if kind in _CLIFFORDS:
+        return kind
+    if kind not in ("rz", "p", "u1", "u2", "u3", "rx"):
         return None
-    if any(isinstance(v, ParameterExpression) or not math.isfinite(v) for v in op.params):
+    params = item.params
+    if any(isinstance(v, ParameterExpression) or not math.isfinite(v) for v in params):
         return None
-    if cls in (RZGate, U1Gate, PhaseGate):
-        return "rz" if cls is RZGate else "p"
-    if cls is U2Gate and tuple(op.params) == (0.0, math.pi):
+    if kind in ("rz", "p", "u1"):
+        return "rz" if kind == "rz" else "p"
+    if kind == "u2" and params == [0.0, math.pi]:
         return "h"
-    if cls is RXGate or (cls is U3Gate and tuple(op.params[1:]) == (-_HALF, _HALF)):
-        return {_HALF: "rx+", -_HALF: "rx-"}.get(op.params[0])
+    if kind == "rx" or (kind == "u3" and params[1:] == [-_HALF, _HALF]):
+        return {_HALF: "rx+", -_HALF: "rx-"}.get(params[0])
     return None
 
 
@@ -106,7 +80,7 @@ def _extract(rows):
     active, stacks, rotations, phase = {}, {}, [], []
     for i, (kind, qs, inst) in enumerate(rows):
         if kind in ("p", "rz"):
-            angle = float(inst.operation.params[0])
+            angle = float(inst.params[0])
             if kind == "p":
                 phase.append(angle / 2)
             x, z = 0, 1 << qs[0]
@@ -156,6 +130,25 @@ def _emit(qc, run):
             x, z, neg = _conjugate(x, z, kind, *masks)
             run[j] = x, z, -angle if neg else angle
 
+    # Fold shared Z factors into the nearest X/Y endpoints with a parity ladder
+    # and a CZ. Recording these steps also uncomputes them with the rest of the basis.
+    x0, z0, _ = run[0]
+    common = z0 & ~x0
+    if x0 and common and all(x == x0 and z & ~x0 == common for x, z, _ in run):
+        anchors = list(_bits(x0))
+        groups = defaultdict(list)
+        for q in _bits(common):
+            a = next((k for k in anchors if k > q), anchors[-1])
+            groups[a, q < a].append(q)
+        for (a, below), wires in groups.items():
+            if not below:
+                wires.reverse()
+            for i, j in pairwise(wires):
+                step("cx", i, j)
+            step("h", a)
+            step("cx", wires[-1], a)
+            step("h", a)
+
     while any(x for x, _, _ in run):
         i = next(i for i, (x, _, _) in enumerate(run) if x)
         x, z, _ = run[i]
@@ -198,42 +191,33 @@ def _emit(qc, run):
         getattr(qc, _INVERSE.get(name, name))(*wires)
 
 
-def _local_parities(out, run):
-    """Fold common spectator Z factors into nearby X/Y endpoints before diagonalizing."""
-    x0, z0, _ = run[0]
-    common = z0 & ~x0
-    if not x0 or not common or any(x != x0 or z & ~x0 != common for x, z, _ in run):
-        _emit(out, run)
-        return
-    anchors = list(_bits(x0))
-    groups = defaultdict(list)
-    for q in _bits(common):
-        a = next((k for k in anchors if k > q), anchors[-1])
-        groups[a, q < a].append(q)
-    # CX(i,j) maps Zi Zj to Zj. The last CZ(j,a) removes Zj from both
-    # Xa Zj and Ya Zj, without introducing a sign.
-    network = QuantumCircuit(out.num_qubits)
-    for (a, below), wires in groups.items():
-        if not below:
-            wires.reverse()
-        for i, j in pairwise(wires):
-            network.cx(i, j)
-        network.h(a)
-        network.cx(wires[-1], a)
-        network.h(a)
-    out.compose(network, inplace=True)
-    _emit(out, [(x, z ^ common, theta) for x, z, theta in run])
-    out.compose(network.inverse(), inplace=True)
-
-
 def _as_network(terms):
     for x, z, angle in terms:
         wires = list(_bits(x | z))
         yield "".join("IXZY"[((x >> q) & 1) + 2 * ((z >> q) & 1)] for q in wires), wires, angle
 
 
-def _rewrite(rows, width, old):
-    data = _extract(rows)
+def _rewrite(rows, width):
+    """Require two rotations and a linked pair of CX gates in this block."""
+    cx = [qs for kind, qs, _ in rows if kind == "cx"]
+    if len(cx) < 4:
+        return None
+    # Track the last CX into each wire until another gate touches it.
+    previous = {}
+    for kind, qs, _ in rows:
+        if kind == "cx":
+            a, b = qs
+            if previous.get(a) not in (None, b) or previous.get(b) not in (None, a):
+                break
+            previous[b] = a
+        previous.pop(qs[0], None)
+    else:
+        return None
+
+    # Gates on untouched wires commute with the entire block.
+    active = set(chain.from_iterable(cx))
+    core = [row for row in rows if row[1][0] in active]
+    data = _extract(core)
     if data is None or len(data[0]) < 2:
         return None
     terms, tail, phase = data
@@ -244,10 +228,15 @@ def _rewrite(rows, width, old):
     else:
         out = QuantumCircuit(width, global_phase=phase)
         for group in runs:
-            _local_parities(out, group)
+            _emit(out, group)
         for _, qs, item in tail:
             out.append(item.operation, qs, copy=False)
-    return out if 2 * out.count_ops().get("cx", 0) <= old else None
+    if 2 * out.count_ops().get("cx", 0) > len(cx):
+        return None
+    for _, qs, item in rows:
+        if qs[0] not in active:
+            out.append(item.operation, qs, copy=False)
+    return out
 
 
 def _shape(op):
@@ -267,12 +256,8 @@ def _shape(op):
         return None
     # Require repeated supports before doing any work on the Clifford frame.
     same = np.all(x[1:] == x[:-1], axis=1)
-    paired = np.zeros(len(op), dtype=bool)
-    paired[:-1] |= same
-    paired[1:] |= same
-    if 4 * np.count_nonzero(high & paired) >= 3 * np.count_nonzero(high):
-        return "xy"
-    return None
+    paired = np.r_[False, same] | np.r_[same, False]
+    return "xy" if 4 * np.count_nonzero(high & paired) >= 3 * np.count_nonzero(high) else None
 
 
 def _evolution(gate, window):
@@ -325,85 +310,24 @@ def _evolution(gate, window):
     return out if out.count_ops().get("cx", 0) < original else None
 
 
-def _linked(dag):
-    """Two adjacent CX gates on three wires can compute a longer parity."""
-    for node in dag.named_nodes("cx"):
-        wires = node.qargs
-        for pred in dag.op_predecessors(node):
-            if pred.name == "cx" and len(pred.qargs) == 2:
-                ctrl, target = pred.qargs
-                if target in wires and ctrl not in wires:
-                    return True
-    return False
-
-
-def _candidate(rows, width):
-    # A block needs at least two closed parity computations for this rewrite.
-    if len(rows) < 6:
-        return None
-    active = set()
-    last_target = {}
-    linked = False
-    count = 0
-    for kind, qs, _ in rows:
-        if kind == "cx":
-            count += 1
-            a, b = qs
-            active.update(qs)
-            if not linked:
-                linked = (a in last_target and last_target[a] != b) or (
-                    b in last_target and last_target[b] != a
-                )
-                last_target.pop(a, None)
-                last_target[b] = a
-        elif not linked:
-            last_target.pop(qs[0], None)
-    if count < 4 or not linked:
-        return None
-    # Single-qubit gates on untouched wires commute with the complete block.
-    # Keep them out of the cost estimate, frame extraction and synthesis.
-    core = [row for row in rows if row[1][0] in active]
-    if sum(k in ("p", "rz") for k, _, _ in core) < 2:
-        return None
-    # rewrite computes the actual replacement, including the residual Clifford.
-    # It requires at least a factor two reduction in CX count in this block.
-    new = _rewrite(core, width, count)
-    if new is None:
-        return None
-    for _, qs, item in rows:
-        if qs[0] not in active:
-            new.append(item.operation, qs, copy=False)
-    return new
-
-
 def _blocks(dag):
     source = dag_to_circuit(dag, copy_operations=False)
     indices = {q: i for i, q in enumerate(source.qubits)}
-    rows = []
-    replacements = []
-
-    def flush(end):
-        block = _candidate(rows, source.num_qubits)
-        if block is not None:
-            replacements.append((end - len(rows), end, block))
-        rows.clear()
-
-    for index, item in enumerate(source.data):
-        kind = None if item.clbits else _kind(item.operation)
-        if kind is None:
-            flush(index)
-        else:
-            rows.append((kind, tuple(indices[q] for q in item.qubits), item))
-    flush(len(source.data))
-    if not replacements:
-        return dag
     out = source.copy_empty_like()
     start = 0
-    for lo, hi, block in replacements:
-        for item in source.data[start:lo]:
-            out._append(item)
-        out.compose(block, inplace=True, copy=False)
-        start = hi
+    rows = []
+    for index, item in enumerate(chain(source.data, [None])):
+        if item is not None and (kind := _kind(item)):
+            rows.append((kind, tuple(indices[q] for q in item.qubits), item))
+            continue
+        if len(rows) >= 6 and (block := _rewrite(rows, source.num_qubits)) is not None:
+            for original in source.data[start : index - len(rows)]:
+                out._append(original)
+            out.compose(block, inplace=True, copy=False)
+            start = index
+        rows.clear()
+    if not start:
+        return dag
     for item in source.data[start:]:
         out._append(item)
     return circuit_to_dag(out, copy_operations=False)
@@ -424,19 +348,8 @@ class OptimizePauliLadders(TransformationPass):
     left alone.  The cost estimates are local and precede routing.  Neither the
     final gate count nor the routed depth is guaranteed to improve.
 
-    Preset pass managers do not include this pass.  To use it before decomposition:
-
-    .. code-block:: python
-
-        from qiskit.transpiler import PassManager, generate_preset_pass_manager
-        from qiskit.transpiler.passes import OptimizePauliLadders
-
-        pm = generate_preset_pass_manager(
-            optimization_level=2, basis_gates=["cx", "rz", "sx", "x"]
-        )
-        if pm.pre_init is None:
-            pm.pre_init = PassManager()
-        pm.pre_init.append(OptimizePauliLadders())
+    To opt in before decomposition, append this pass to the preset pass
+    manager's ``pre_init`` stage. No preset enables it by default.
     """
 
     def run(self, dag):
@@ -444,8 +357,17 @@ class OptimizePauliLadders(TransformationPass):
         counts = dag.count_ops(recurse=False)
         rotations = sum(counts.get(k, 0) for k in ("rz", "p", "u1"))
         # These are necessary lower bounds for the existing local rewrite.
-        if rotations >= 2 and counts.get("cx", 0) >= 4 and _linked(dag):
-            dag = _blocks(dag)
+        if rotations >= 2 and counts.get("cx", 0) >= 4:
+            # Skip circuit conversion when no CX extends the parity of a previous CX.
+            if any(
+                pred.name == "cx"
+                and len(pred.qargs) == 2
+                and pred.qargs[1] in node.qargs
+                and pred.qargs[0] not in node.qargs
+                for node in dag.named_nodes("cx")
+                for pred in dag.op_predecessors(node)
+            ):
+                dag = _blocks(dag)
         if counts.get("PauliEvolution"):
             for node in dag.op_nodes(PauliEvolutionGate):
                 new = _evolution(node.op, 512)
