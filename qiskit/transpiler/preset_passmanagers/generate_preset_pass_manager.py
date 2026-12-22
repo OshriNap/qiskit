@@ -287,6 +287,15 @@ def generate_preset_pass_manager(
     else:
         raise ValueError(f"Invalid optimization level {optimization_level}")
 
+    # Measurement only, not for merge: run the optional pass in both measured presets.
+    if optimization_level in (2, 3) and pm_config.target is not None:
+        from qiskit.transpiler import PassManager
+        from qiskit.transpiler.passes import StarTreePreRouting
+
+        if pm.pre_init is None:
+            pm.pre_init = PassManager()
+        pm.pre_init.append(StarTreePreRouting(pm_config.target))
+
     return pm
 
 
