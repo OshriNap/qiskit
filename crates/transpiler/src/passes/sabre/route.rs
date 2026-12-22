@@ -36,7 +36,7 @@ use smallvec::{SmallVec, smallvec};
 
 use super::dag::{InteractionKind, SabreDAG};
 use super::heuristic::{BasicHeuristic, DecayHeuristic, Heuristic, SetScaling};
-use super::layer::Layers;
+use super::layer::{Layer, Layers};
 use super::vec_map::VecMap;
 use crate::TranspilerError;
 use crate::neighbors::Neighbors;
@@ -562,12 +562,424 @@ fn satisfy_successor_edges(
     }
 }
 
+/// How a routing trial handles a ready two-qubit node whose place in a layer is taken by another
+/// node on one of its qubits.
+///
+/// In a [SabreDAG] built by [SabreDAG::from_dag], the two-qubit nodes on each qubit are totally
+/// ordered, so this never happens.  In a commutation-set DAG (see
+/// [SabreDAG::commutation_set_dag]), several nodes on a qubit can be ready at once, and
+/// [WaitingLists] keeps the ones that do not fit.  The default methods are the layer operations
+/// that the first kind of DAG needs, and [NoWaiting] uses them all.  [State] is generic over this
+/// so that the trials that route a DAG from `from_dag` compile to their own code, with no check for
+/// waiting nodes.  A `State` with an `Option<WaitingLists>` field instead made routing measurably
+/// slower with the option off.
+trait Waiting {
+    fn new(num_layers: u16, num_qubits: u32) -> Self;
+
+    /// Insert a two-qubit node that is not routable into layer `layer`, which it has just reached.
+    #[inline]
+    fn insert_into_layer(
+        &mut self,
+        _problem: RoutingProblem,
+        layers: &mut Layers,
+        layout: &NLayout,
+        layer: u16,
+        node: NodeIndex,
+        qubits: [VirtualQubit; 2],
+    ) {
+        layers.insert(layer, node, qubits, layout);
+    }
+
+    /// Remove a two-qubit node from the lookahead layers, because it has reached the front level.
+    #[inline]
+    fn remove_from_lookahead(
+        &mut self,
+        layers: &mut Layers,
+        layout: &NLayout,
+        node: NodeIndex,
+        _qubits: [VirtualQubit; 2],
+    ) {
+        layers.remove(node, layout);
+    }
+
+    /// Remove a routable two-qubit node from the front layer, because it is about to be routed.
+    #[inline]
+    fn remove_from_front(
+        &mut self,
+        _problem: RoutingProblem,
+        layers: &mut Layers,
+        layout: &NLayout,
+        node: NodeIndex,
+    ) {
+        assert_eq!(
+            layers.remove(node, layout),
+            Some(0),
+            "only nodes in the front layer can begin a routing update",
+        );
+    }
+
+    /// Satisfy the outgoing edges of the nodes that [State::begin] put at the level of `layer`.
+    #[inline]
+    fn satisfy_edges_at_level(
+        &self,
+        problem: RoutingProblem,
+        layers: &Layers,
+        layer: u16,
+        predecessors: &mut VecMap<NodeIndex, u32>,
+        visit: &mut VecDeque<NodeIndex>,
+    ) {
+        for (node, _) in layers.layers()[layer as usize].iter_gates() {
+            satisfy_successor_edges(node, problem.sabre, predecessors, |satisfied| {
+                visit.push_back(satisfied)
+            });
+        }
+    }
+
+    /// Offer one front-layer place that a node left to the nodes that wait for it, and push those
+    /// of them that are routable to `routable`.  Return `false` if no node left a place.
+    #[inline]
+    fn offer_front_place(
+        &mut self,
+        _problem: RoutingProblem,
+        _layers: &mut Layers,
+        _layout: &NLayout,
+        _routable: &mut Vec<NodeIndex>,
+    ) -> bool {
+        false
+    }
+
+    /// Offer the lookahead-layer places that nodes left to the nodes that wait for them.
+    #[inline]
+    fn offer_lookahead_places(
+        &mut self,
+        _problem: RoutingProblem,
+        _layers: &mut Layers,
+        _layout: &NLayout,
+    ) {
+    }
+
+    /// Push the nodes that wait for the front layer on the qubits of `swap`, and are routable after
+    /// it, to `routable`.
+    #[inline]
+    fn find_routable_after_swap(
+        &self,
+        _problem: RoutingProblem,
+        _layout: &NLayout,
+        _swap: [PhysicalQubit; 2],
+        _routable: &mut Vec<NodeIndex>,
+    ) {
+    }
+}
+
+/// Routing state for a [SabreDAG] built by [SabreDAG::from_dag], where no node ever waits.
+struct NoWaiting;
+
+impl Waiting for NoWaiting {
+    #[inline]
+    fn new(_num_layers: u16, _num_qubits: u32) -> Self {
+        NoWaiting
+    }
+}
+
+/// Return the qubits of a two-qubit node.
+#[inline]
+fn two_q_qubits(problem: RoutingProblem, node: NodeIndex) -> [VirtualQubit; 2] {
+    let InteractionKind::TwoQ(qubits) = problem.sabre.dag[node].kind else {
+        panic!("only two-qubit nodes are in layers");
+    };
+    qubits
+}
+
+/// Return whether neither qubit of a two-qubit node has a node in `layer`.
+#[inline]
+fn layer_has_room(layer: &Layer, qubits: [VirtualQubit; 2]) -> bool {
+    layer.node_of(qubits[0]).is_none() && layer.node_of(qubits[1]).is_none()
+}
+
+/// Routing state for a commutation-set DAG (see [SabreDAG::commutation_set_dag]).
+///
+/// A layer holds at most one node per qubit.  A node that belongs in a layer but has no room there
+/// waits for that layer, in the lists of both its qubits.  A node that waits for the front layer
+/// also goes into the first lookahead layer, or waits for it, so that the heuristic still counts
+/// it.  Every waiting node collides in its layer with a node on one of its qubits, because each
+/// place that a node leaves is offered to the nodes that wait for it.  It follows that no node
+/// waits when the front layer is empty, and that a waiting node that the release valve makes
+/// routable is found when the node it collides with leaves the front layer.
+struct WaitingLists {
+    /// For each layer and each virtual qubit, the nodes on that qubit that wait for the layer.  A
+    /// node is in the lists of both its qubits.  The lists are about as long as a commutation set
+    /// at most, so they are `Vec`s searched linearly.
+    lists: Box<[Box<[Vec<NodeIndex>]>]>,
+    /// The virtual qubits whose front-layer place a node left since it was last offered.  This is
+    /// a stack, and can hold a qubit twice; offering a place that is taken does nothing.
+    vacated_front: Vec<VirtualQubit>,
+    /// As `vacated_front`, for the lookahead layers, with the layer of each place.
+    vacated_lookahead: Vec<(u16, VirtualQubit)>,
+}
+
+impl WaitingLists {
+    /// Add `node` to the lists of the nodes that wait for layer `layer`.
+    fn start_waiting(&mut self, layer: u16, node: NodeIndex, qubits: [VirtualQubit; 2]) {
+        for q in qubits {
+            self.lists[layer as usize][q.index()].push(node);
+        }
+    }
+
+    /// Remove `node` from the lists of the nodes that wait for layer `layer`.
+    fn stop_waiting(&mut self, layer: u16, node: NodeIndex, qubits: [VirtualQubit; 2]) {
+        for q in qubits {
+            self.lists[layer as usize][q.index()].retain(|n| *n != node);
+        }
+    }
+
+    /// Remove `node` from the layer it is in, recording the place it leaves, and from every
+    /// waiting list.
+    fn remove_from_layers_and_lists(
+        &mut self,
+        layers: &mut Layers,
+        layout: &NLayout,
+        node: NodeIndex,
+        qubits: [VirtualQubit; 2],
+    ) {
+        match layers.remove(node, layout) {
+            Some(0) => self.vacated_front.extend(qubits),
+            Some(layer) => self.vacated_lookahead.extend(qubits.map(|q| (layer, q))),
+            None => (),
+        }
+        for layer in 0..self.lists.len() as u16 {
+            self.stop_waiting(layer, node, qubits);
+        }
+    }
+
+    /// Insert `node` into lookahead layer `layer` if there is room, or make it wait for the layer.
+    fn insert_into_lookahead_or_wait(
+        &mut self,
+        layers: &mut Layers,
+        layout: &NLayout,
+        layer: u16,
+        node: NodeIndex,
+        qubits: [VirtualQubit; 2],
+    ) {
+        if layer_has_room(&layers.layers()[layer as usize], qubits) {
+            layers.insert(layer, node, qubits, layout);
+        } else {
+            self.start_waiting(layer, node, qubits);
+        }
+    }
+
+    /// Make `node` wait for the front layer.
+    fn wait_for_front(
+        &mut self,
+        layers: &mut Layers,
+        layout: &NLayout,
+        node: NodeIndex,
+        qubits: [VirtualQubit; 2],
+    ) {
+        self.start_waiting(0, node, qubits);
+        if layers.num_layers().get() > 1 {
+            self.insert_into_lookahead_or_wait(layers, layout, 1, node, qubits);
+        }
+    }
+
+    /// Insert a node that is not routable into the front layer, or make it wait.  If it collides
+    /// with a front-layer node on only one qubit, the one of the two whose qubits are closer takes
+    /// the place.
+    fn insert_into_front_or_wait(
+        &mut self,
+        problem: RoutingProblem,
+        layers: &mut Layers,
+        layout: &NLayout,
+        node: NodeIndex,
+        qubits: [VirtualQubit; 2],
+    ) {
+        let front = layers.front();
+        match (front.node_of(qubits[0]), front.node_of(qubits[1])) {
+            (None, None) => {
+                layers.insert(0, node, qubits, layout);
+                return;
+            }
+            (Some(other), None) | (None, Some(other)) => {
+                let other_qubits = two_q_qubits(problem, other);
+                let dist = |q: [VirtualQubit; 2]| {
+                    problem.target.distance[[layout[q[0]].index(), layout[q[1]].index()]]
+                };
+                if dist(qubits) < dist(other_qubits) {
+                    layers.remove(other, layout);
+                    layers.insert(0, node, qubits, layout);
+                    // The qubit that `other` does not share with `node` is now free.
+                    self.vacated_front
+                        .extend(other_qubits.into_iter().filter(|q| !qubits.contains(q)));
+                    self.wait_for_front(layers, layout, other, other_qubits);
+                    return;
+                }
+            }
+            (Some(_), Some(_)) => (),
+        }
+        self.wait_for_front(layers, layout, node, qubits);
+    }
+}
+
+impl Waiting for WaitingLists {
+    fn new(num_layers: u16, num_qubits: u32) -> Self {
+        Self {
+            lists: (0..num_layers)
+                .map(|_| vec![Vec::new(); num_qubits as usize].into())
+                .collect(),
+            vacated_front: Vec::new(),
+            vacated_lookahead: Vec::new(),
+        }
+    }
+
+    fn insert_into_layer(
+        &mut self,
+        problem: RoutingProblem,
+        layers: &mut Layers,
+        layout: &NLayout,
+        layer: u16,
+        node: NodeIndex,
+        qubits: [VirtualQubit; 2],
+    ) {
+        if layer == 0 {
+            self.insert_into_front_or_wait(problem, layers, layout, node, qubits);
+        } else {
+            // The node is in, or waits for, a later layer.
+            self.remove_from_layers_and_lists(layers, layout, node, qubits);
+            self.insert_into_lookahead_or_wait(layers, layout, layer, node, qubits);
+        }
+    }
+
+    fn remove_from_lookahead(
+        &mut self,
+        layers: &mut Layers,
+        layout: &NLayout,
+        node: NodeIndex,
+        qubits: [VirtualQubit; 2],
+    ) {
+        self.remove_from_layers_and_lists(layers, layout, node, qubits);
+    }
+
+    fn remove_from_front(
+        &mut self,
+        problem: RoutingProblem,
+        layers: &mut Layers,
+        layout: &NLayout,
+        node: NodeIndex,
+    ) {
+        // A routable node is in the front layer, or waits for it.
+        let qubits = two_q_qubits(problem, node);
+        debug_assert!(
+            layers.front().node_of(qubits[0]) == Some(node)
+                || self.lists[0][qubits[0].index()].contains(&node),
+            "only nodes at the front level can begin a routing update",
+        );
+        self.remove_from_layers_and_lists(layers, layout, node, qubits);
+    }
+
+    fn satisfy_edges_at_level(
+        &self,
+        problem: RoutingProblem,
+        layers: &Layers,
+        layer: u16,
+        predecessors: &mut VecMap<NodeIndex, u32>,
+        visit: &mut VecDeque<NodeIndex>,
+    ) {
+        let waiting = self.lists[layer as usize].iter().flatten().copied();
+        let in_layer = layers.layers()[layer as usize].iter_gates().map(|(n, _)| n);
+        for node in in_layer.chain(waiting) {
+            // A node waiting for the front layer is also in or waiting for the first lookahead
+            // layer, but it is at the front level, so its edges are satisfied already.  A waiting
+            // node is in two lists, and this skips it the second time.
+            if predecessors[node] != u32::MAX {
+                satisfy_successor_edges(node, problem.sabre, predecessors, |satisfied| {
+                    visit.push_back(satisfied)
+                });
+            }
+        }
+    }
+
+    fn offer_front_place(
+        &mut self,
+        problem: RoutingProblem,
+        layers: &mut Layers,
+        layout: &NLayout,
+        routable: &mut Vec<NodeIndex>,
+    ) -> bool {
+        let Some(qubit) = self.vacated_front.pop() else {
+            return false;
+        };
+        // The routable nodes waiting on `qubit` go to the caller to be routed; of the others that
+        // have room, the closest one takes the place.
+        let dist = |q: [VirtualQubit; 2]| {
+            problem.target.distance[[layout[q[0]].index(), layout[q[1]].index()]]
+        };
+        let mut closest: Option<(f64, NodeIndex, [VirtualQubit; 2])> = None;
+        for &node in &self.lists[0][qubit.index()] {
+            let qubits = two_q_qubits(problem, node);
+            if problem
+                .target
+                .neighbors
+                .contains_edge(layout[qubits[0]], layout[qubits[1]])
+            {
+                if !routable.contains(&node) {
+                    routable.push(node);
+                }
+            } else if layer_has_room(layers.front(), qubits)
+                && closest.is_none_or(|(best, _, _)| dist(qubits) < best)
+            {
+                closest = Some((dist(qubits), node, qubits));
+            }
+        }
+        if let Some((_, node, qubits)) = closest {
+            self.remove_from_layers_and_lists(layers, layout, node, qubits);
+            layers.insert(0, node, qubits, layout);
+        }
+        true
+    }
+
+    fn offer_lookahead_places(
+        &mut self,
+        problem: RoutingProblem,
+        layers: &mut Layers,
+        layout: &NLayout,
+    ) {
+        while let Some((layer, qubit)) = self.vacated_lookahead.pop() {
+            let fits = self.lists[layer as usize][qubit.index()]
+                .iter()
+                .map(|&node| (node, two_q_qubits(problem, node)))
+                .find(|(_, qubits)| layer_has_room(&layers.layers()[layer as usize], *qubits));
+            if let Some((node, qubits)) = fits {
+                self.stop_waiting(layer, node, qubits);
+                layers.insert(layer, node, qubits, layout);
+            }
+        }
+    }
+
+    fn find_routable_after_swap(
+        &self,
+        problem: RoutingProblem,
+        layout: &NLayout,
+        swap: [PhysicalQubit; 2],
+        routable: &mut Vec<NodeIndex>,
+    ) {
+        for qubit in swap {
+            for &node in &self.lists[0][layout[qubit].index()] {
+                let [a, b] = two_q_qubits(problem, node);
+                if problem.target.neighbors.contains_edge(layout[a], layout[b])
+                    && !routable.contains(&node)
+                {
+                    routable.push(node);
+                }
+            }
+        }
+    }
+}
+
 /// Long-term internal state of the Sabre routing algorithm.
 ///
 /// This includes all the scratch space and tracking that we use over the course of many swap
 /// insertions, but doesn't include ephemeral state that never needs to leave the main loop.  This
 /// is mostly just a convenience, so we don't have to pass everything from function to function.
-struct State {
+struct State<W> {
     layout: NLayout,
     layers: Layers,
     /// How many predecessors still need to be satisfied for each node index before it can enter the
@@ -590,9 +1002,11 @@ struct State {
     best_swaps: Vec<[PhysicalQubit; 2]>,
     rng: Pcg64Mcg,
     seed: u64,
+    /// The nodes that wait for a place in a layer, in a commuting trial.
+    waiting: W,
 }
 
-impl State {
+impl<W: Waiting> State<W> {
     /// Initialize a new state and routing order.
     ///
     /// This routes all initially routable instructions, and fully prepares the layer structures for
@@ -620,6 +1034,7 @@ impl State {
         // in a layer, it must already have been in the following layer.
         let mut visit = VecDeque::new();
         let mut predecessors = vec![VecMap::from(vec![0; problem.sabre.dag.node_count()])];
+        let mut waiting = W::new(num_layers, num_qubits);
 
         // First, this is the general structure of the graph before we start doing anything.
         for edge in problem.sabre.dag.edge_references() {
@@ -636,9 +1051,16 @@ impl State {
                     &mut predecessors[0],
                     |satisfied| visit.push_back(satisfied),
                 ),
-                Err(qubits) => layers.insert(0, node, qubits, &layout),
+                Err(qubits) => {
+                    waiting.insert_into_layer(problem, &mut layers, &layout, 0, node, qubits)
+                }
             }
         }
+        // A place that a node left in the front layer can only go to a waiting node here, because
+        // a waiting node was not routable when it was visited, and the layout has not changed.
+        let mut routable = Vec::new();
+        while waiting.offer_front_place(problem, &mut layers, &layout, &mut routable) {}
+        debug_assert!(routable.is_empty());
 
         // For the rest of the layers, we start from the topological state of the previous layer,
         // but consider all 2q gates in the previous layer to _also_ be satisfied.  We don't need
@@ -648,14 +1070,13 @@ impl State {
                 .last()
                 .expect("we always have at least the front layer")
                 .clone();
-            for (node, _) in layers.layers()[num_layer as usize - 1].iter_gates() {
-                satisfy_successor_edges(
-                    node,
-                    problem.sabre,
-                    &mut these_predecessors,
-                    |satisfied| visit.push_back(satisfied),
-                );
-            }
+            waiting.satisfy_edges_at_level(
+                problem,
+                &layers,
+                num_layer - 1,
+                &mut these_predecessors,
+                &mut visit,
+            );
             while let Some(node) = visit.pop_front() {
                 match &problem.sabre.dag[node].kind {
                     InteractionKind::Synchronize | InteractionKind::ControlFlow(_) => {
@@ -666,13 +1087,19 @@ impl State {
                             |satisfied| visit.push_back(satisfied),
                         );
                     }
-                    InteractionKind::TwoQ(qubits) => {
-                        layers.insert(num_layer, node, *qubits, &layout)
-                    }
+                    InteractionKind::TwoQ(qubits) => waiting.insert_into_layer(
+                        problem,
+                        &mut layers,
+                        &layout,
+                        num_layer,
+                        node,
+                        *qubits,
+                    ),
                 }
             }
             predecessors.push(these_predecessors);
         }
+        waiting.offer_lookahead_places(problem, &mut layers, &layout);
 
         let state = State {
             predecessors: predecessors.into(),
@@ -685,6 +1112,7 @@ impl State {
             best_swaps: Vec::new(),
             rng: Pcg64Mcg::seed_from_u64(seed),
             seed,
+            waiting,
         };
         (state, order)
     }
@@ -717,69 +1145,112 @@ impl State {
             )
     }
 
-    /// Update the topological frontiers of each layer caused by the given front-layer nodes
-    /// becoming routable.
+    /// Push the nodes that are routable after `swap` to `routable`: the front-layer node on each of
+    /// its qubits, and, in a commuting trial, the nodes that wait for the front layer on them.
+    #[inline]
+    fn find_routable_after_swap(
+        &self,
+        problem: RoutingProblem,
+        swap: [PhysicalQubit; 2],
+        routable: &mut Vec<NodeIndex>,
+    ) {
+        // These two nodes can't be the same; if they are, then the gate is on both qubits of the
+        // swap, and so it would have been routable before we applied the swap too, and found then.
+        if let Some(node) = self.routable_node_on_qubit(problem, swap[1]) {
+            routable.push(node);
+        }
+        if let Some(node) = self.routable_node_on_qubit(problem, swap[0]) {
+            routable.push(node);
+        }
+        self.waiting
+            .find_routable_after_swap(problem, &self.layout, swap, routable);
+    }
+
+    /// Update the topological frontiers of each layer caused by the given nodes becoming routable,
+    /// and empty `routable`.  In a commuting trial, the nodes that wait for the places these nodes
+    /// leave are routed too, if they are routable.
     ///
     /// # Panics
     ///
-    /// If any node in `nodes` is not both in the front layer and routable.
+    /// If any node in `routable` is not both routable and in the front layer (or, in a commuting
+    /// trial, waiting for it).
     fn update_route<'a>(
         &mut self,
         problem: RoutingProblem<'a>,
         order: &mut Order<'a>,
-        nodes: &[NodeIndex],
+        routable: &mut Vec<NodeIndex>,
         mut initial_swaps: Option<Vec<[PhysicalQubit; 2]>>,
     ) {
-        // The delta-updates to layers only works if we know that we're starting the update from a
-        // set of nodes that are in the front layer, and the rest of the layer structure is already
-        // fully initialised.
-        for &node in nodes {
-            assert_eq!(
-                self.layers.remove(node, &self.layout),
-                Some(0),
-                "only nodes in the front layer can begin a routing update",
-            );
-            try_route(
-                node,
-                &mut initial_swaps,
-                problem,
-                order,
-                &self.layout,
-                self.seed,
-            )
-            .expect("incoming nodes must be routable");
-            satisfy_successor_edges(
-                node,
-                problem.sabre,
-                &mut self.predecessors[0],
-                |satisfied| self.visit.push_back(satisfied),
-            )
-        }
         let sabre_dag = &problem.sabre.dag;
-        while let Some(node) = self.visit.pop_front() {
-            if self.layers.num_layers().get() > 1
-                && let InteractionKind::TwoQ(_) = &sabre_dag[node].kind
-            {
-                self.layers.remove(node, &self.layout);
-                self.reached_previous_layer.push(node);
-            }
-            match try_route(
-                node,
-                &mut initial_swaps,
-                problem,
-                order,
-                &self.layout,
-                self.seed,
-            ) {
-                Ok(()) => satisfy_successor_edges(
+        // With a [SabreDAG] from `from_dag`, this loop runs only once.  In a commuting trial, each
+        // front-layer place that a node leaves is offered to the nodes that wait for it, and those
+        // of them that are routable are routed on the next pass.
+        loop {
+            // The delta-updates to layers only works if we know that we're starting the update
+            // from a set of nodes that are in the front layer, and the rest of the layer structure
+            // is already fully initialised.
+            for node in routable.drain(..) {
+                self.waiting
+                    .remove_from_front(problem, &mut self.layers, &self.layout, node);
+                try_route(
+                    node,
+                    &mut initial_swaps,
+                    problem,
+                    order,
+                    &self.layout,
+                    self.seed,
+                )
+                .expect("incoming nodes must be routable");
+                satisfy_successor_edges(
                     node,
                     problem.sabre,
                     &mut self.predecessors[0],
                     |satisfied| self.visit.push_back(satisfied),
-                ),
-                Err(qubits) => {
-                    self.layers.insert(0, node, qubits, &self.layout);
+                )
+            }
+            while let Some(node) = self.visit.pop_front() {
+                if self.layers.num_layers().get() > 1
+                    && let InteractionKind::TwoQ(qubits) = &sabre_dag[node].kind
+                {
+                    self.waiting.remove_from_lookahead(
+                        &mut self.layers,
+                        &self.layout,
+                        node,
+                        *qubits,
+                    );
+                    self.reached_previous_layer.push(node);
                 }
+                match try_route(
+                    node,
+                    &mut initial_swaps,
+                    problem,
+                    order,
+                    &self.layout,
+                    self.seed,
+                ) {
+                    Ok(()) => satisfy_successor_edges(
+                        node,
+                        problem.sabre,
+                        &mut self.predecessors[0],
+                        |satisfied| self.visit.push_back(satisfied),
+                    ),
+                    Err(qubits) => {
+                        self.waiting.insert_into_layer(
+                            problem,
+                            &mut self.layers,
+                            &self.layout,
+                            0,
+                            node,
+                            qubits,
+                        );
+                    }
+                }
+            }
+            if !self
+                .waiting
+                .offer_front_place(problem, &mut self.layers, &self.layout, routable)
+            {
+                break;
             }
         }
 
@@ -812,7 +1283,14 @@ impl State {
                         });
                     }
                     InteractionKind::TwoQ(qubits) => {
-                        self.layers.insert(num_layer, node, *qubits, &self.layout);
+                        self.waiting.insert_into_layer(
+                            problem,
+                            &mut self.layers,
+                            &self.layout,
+                            num_layer,
+                            node,
+                            *qubits,
+                        );
                         if num_layer < self.layers.num_layers().get() - 1 {
                             self.reached_previous_layer.push(node);
                         }
@@ -820,6 +1298,8 @@ impl State {
                 }
             }
         }
+        self.waiting
+            .offer_lookahead_places(problem, &mut self.layers, &self.layout);
         assert!(
             initial_swaps.is_none(),
             "if initial swaps are given, at least one node must be known to be routable"
@@ -1048,8 +1528,17 @@ pub fn swap_map<'a>(
         num_trials > 1
             && run_in_parallel.unwrap_or_else(|| getenv_use_multiple_threads() && num_trials > 1),
     )
-    .map(|seed| swap_map_trial(problem, initial_layout, seed))
     .enumerate()
+    .map(|(index, seed)| {
+        // Commuting trials are chosen by index, so that the first trial is always one.
+        let result = match problem.heuristic.commutation {
+            Some(commutation) if commutation.is_commuting_trial(index) => {
+                commuting_trial(problem, initial_layout, seed)
+            }
+            _ => swap_map_trial(problem, initial_layout, seed),
+        };
+        (index, result)
+    })
     .min_by_key(|(index, result)| (result.order.swap_count(), *index))
     .map(|(_, result)| result)
     .expect("must have at least one trial")
@@ -1061,7 +1550,58 @@ pub fn swap_map_trial<'a>(
     initial_layout: &NLayout,
     seed: u64,
 ) -> RoutingResult<'a> {
-    let (mut state, mut order) = State::begin(problem, initial_layout.clone(), seed);
+    route_trial::<NoWaiting>(problem, initial_layout, seed)
+}
+
+/// Return whether every two-qubit node of the problem is already on a coupling edge under
+/// `layout`, so that routing needs no swap outside control-flow blocks.
+fn routable_without_swaps(problem: RoutingProblem, layout: &NLayout) -> bool {
+    problem
+        .sabre
+        .dag
+        .node_weights()
+        .all(|node| match node.kind {
+            InteractionKind::TwoQ([a, b]) => {
+                problem.target.neighbors.contains_edge(layout[a], layout[b])
+            }
+            InteractionKind::Synchronize | InteractionKind::ControlFlow(_) => true,
+        })
+}
+
+/// Run a single commuting trial of the Sabre routing algorithm: a trial that routes the
+/// commutation-set DAG of the problem (see [SabreDAG::commutation_set_dag]).  Control-flow blocks
+/// are routed by [swap_map_trial], as in the other trials.
+///
+/// If routing from `initial_layout` needs no swap, or no commutation set has more than one node,
+/// this runs [swap_map_trial] instead, so that a circuit that is already routable keeps its order.
+fn commuting_trial<'a>(
+    problem: RoutingProblem<'a>,
+    initial_layout: &NLayout,
+    seed: u64,
+) -> RoutingResult<'a> {
+    let commutation = problem
+        .heuristic
+        .commutation
+        .expect("only a heuristic with a commutation component has commuting trials");
+    // The cheap check comes first, so that the commutation-set DAG is only built when it is used.
+    if !routable_without_swaps(problem, initial_layout)
+        && let Some(sets) = problem
+            .sabre
+            .commutation_set_dag(problem.dag, commutation.max_set_size)
+    {
+        return route_trial::<WaitingLists>(problem.with_sabre(sets), initial_layout, seed);
+    }
+    swap_map_trial(problem, initial_layout, seed)
+}
+
+/// Run a single trial of the Sabre routing algorithm, with nodes waiting for a place in a layer as
+/// `W` says.
+fn route_trial<'a, W: Waiting>(
+    problem: RoutingProblem<'a>,
+    initial_layout: &NLayout,
+    seed: u64,
+) -> RoutingResult<'a> {
+    let (mut state, mut order) = State::<W>::begin(problem, initial_layout.clone(), seed);
 
     let mut routable_nodes = Vec::<NodeIndex>::with_capacity(2);
     let mut num_search_steps = 0;
@@ -1075,15 +1615,7 @@ pub fn swap_map_trial<'a>(
             let best_swap = state.choose_best_swap(problem);
             state.apply_swap(best_swap);
             current_swaps.push(best_swap);
-            // These two nodes can't be the same; if they are, then the gate is on both qubits of
-            // the swap, and so it would have been routable before we applied the swap too, i.e.
-            // during the last iteration of the loop.
-            if let Some(node) = state.routable_node_on_qubit(problem, best_swap[1]) {
-                routable_nodes.push(node);
-            }
-            if let Some(node) = state.routable_node_on_qubit(problem, best_swap[0]) {
-                routable_nodes.push(node);
-            }
+            state.find_routable_after_swap(problem, best_swap, &mut routable_nodes);
             if let Some(DecayHeuristic { increment, reset }) = problem.heuristic.decay {
                 num_search_steps += 1;
                 if num_search_steps >= reset {
@@ -1106,12 +1638,16 @@ pub fn swap_map_trial<'a>(
             let force_routed = state.force_enable_closest_node(problem, &mut current_swaps);
             routable_nodes.extend(force_routed);
         }
-        state.update_route(problem, &mut order, &routable_nodes, Some(current_swaps));
+        state.update_route(
+            problem,
+            &mut order,
+            &mut routable_nodes,
+            Some(current_swaps),
+        );
 
         if problem.heuristic.decay.is_some() {
             state.decay.fill(1.);
         }
-        routable_nodes.clear();
     }
     RoutingResult {
         problem,

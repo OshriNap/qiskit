@@ -28,7 +28,10 @@ pub(crate) use route::sabre_routing;
 pub mod sabre {
     #[pymodule_export]
     use super::{
-        heuristic::{BasicHeuristic, DecayHeuristic, Heuristic, LookaheadHeuristic, SetScaling},
+        heuristic::{
+            BasicHeuristic, CommutationHeuristic, DecayHeuristic, Heuristic, LookaheadHeuristic,
+            SetScaling,
+        },
         layout::py_sabre_layout_and_routing,
         route::{PyRoutingTarget, py_sabre_routing},
     };

@@ -174,6 +174,61 @@ impl DecayHeuristic {
     }
 }
 
+/// Define the characteristics of the "commutation" heuristic.  In this, every
+/// :attr:`trial_period`-th routing trial, starting with the first, routes the two-qubit gates of
+/// each commutation set in any order instead of the written one.  A commutation set is a run of at
+/// most :attr:`max_set_size` nodes on one qubit that all commute with one single-qubit Pauli on it.
+#[pyclass(from_py_object)]
+#[pyo3(module = "qiskit._accelerate.sabre", frozen)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CommutationHeuristic {
+    /// The most nodes in one commutation set.  A run of gates on one pair of qubits is one node.
+    pub max_set_size: usize,
+    /// The number of routing trials from one trial that uses commutation sets to the next.
+    pub trial_period: usize,
+}
+impl_intopyobject_for_copy_pyclass!(CommutationHeuristic);
+impl CommutationHeuristic {
+    /// Construct a new commutation heuristic.
+    ///
+    /// Fails if either value is zero.
+    pub fn new(max_set_size: usize, trial_period: usize) -> Option<Self> {
+        (max_set_size > 0 && trial_period > 0).then_some(Self {
+            max_set_size,
+            trial_period,
+        })
+    }
+
+    /// Return whether the routing trial with this index uses commutation sets.
+    #[inline]
+    pub fn is_commuting_trial(&self, trial: usize) -> bool {
+        trial.is_multiple_of(self.trial_period)
+    }
+}
+#[pymethods]
+impl CommutationHeuristic {
+    #[new]
+    pub fn py_new(max_set_size: usize, trial_period: usize) -> PyResult<Self> {
+        Self::new(max_set_size, trial_period)
+            .ok_or_else(|| PyValueError::new_err("max_set_size and trial_period must be non-zero"))
+    }
+
+    pub fn __getnewargs__(&self, py: Python) -> PyResult<Py<PyAny>> {
+        (self.max_set_size, self.trial_period).into_py_any(py)
+    }
+
+    pub fn __eq__(&self, py: Python, other: Py<PyAny>) -> bool {
+        other.extract::<Self>(py).is_ok_and(|other| self == &other)
+    }
+
+    pub fn __repr__(&self, py: Python) -> PyResult<Py<PyAny>> {
+        let fmt = "CommutationHeuristic(max_set_size={!r}, trial_period={!r})";
+        PyString::new(py, fmt)
+            .call_method1("format", (self.max_set_size, self.trial_period))?
+            .into_py_any(py)
+    }
+}
+
 /// A complete description of the heuristic that Sabre will use.  See the individual elements for a
 /// greater description.
 ///
@@ -192,6 +247,7 @@ pub struct Heuristic {
     pub decay: Option<DecayHeuristic>,
     pub best_epsilon: f64,
     pub attempt_limit: usize,
+    pub commutation: Option<CommutationHeuristic>,
 }
 
 #[pymethods]
@@ -215,14 +271,17 @@ impl Heuristic {
     ///         disabled entirely, Sabre will enter an infinite loop.
     ///     best_epsilon (float): the floating-point epsilon to use when comparing scores to find
     ///         the best value.
+    ///     commutation (CommutationHeuristic | None): the ``commutation`` component of the
+    ///         heuristic, as set by :meth:`with_commutation`, or ``None`` to leave it out.
     #[new]
-    #[pyo3(signature = (basic=None, lookahead=None, decay=None, attempt_limit=1000, best_epsilon=1e-10))]
+    #[pyo3(signature = (basic=None, lookahead=None, decay=None, attempt_limit=1000, best_epsilon=1e-10, commutation=None))]
     pub fn new(
         basic: Option<BasicHeuristic>,
         lookahead: Option<LookaheadHeuristic>,
         decay: Option<DecayHeuristic>,
         attempt_limit: Option<usize>,
         best_epsilon: f64,
+        commutation: Option<CommutationHeuristic>,
     ) -> Self {
         Self {
             basic,
@@ -230,6 +289,7 @@ impl Heuristic {
             decay,
             best_epsilon,
             attempt_limit: attempt_limit.unwrap_or(usize::MAX),
+            commutation,
         }
     }
 
@@ -240,6 +300,7 @@ impl Heuristic {
             self.decay,
             self.attempt_limit,
             self.best_epsilon,
+            self.commutation,
         )
             .into_py_any(py)
     }
@@ -276,8 +337,17 @@ impl Heuristic {
         }
     }
 
+    /// Set the commutation-set size limit and the trial period of the ``commutation`` heuristic.
+    /// Both must be non-zero.
+    pub fn with_commutation(&self, max_set_size: usize, trial_period: usize) -> PyResult<Self> {
+        Ok(Self {
+            commutation: Some(CommutationHeuristic::py_new(max_set_size, trial_period)?),
+            ..self.clone()
+        })
+    }
+
     pub fn __repr__(&self, py: Python) -> PyResult<Py<PyAny>> {
-        let fmt = "Heuristic(basic={!r}, lookahead={!r}, decay={!r}, attempt_limit={!r}, best_epsilon={!r})";
+        let fmt = "Heuristic(basic={!r}, lookahead={!r}, decay={!r}, attempt_limit={!r}, best_epsilon={!r}, commutation={!r})";
         PyString::new(py, fmt)
             .call_method1(
                 "format",
@@ -287,6 +357,7 @@ impl Heuristic {
                     self.decay,
                     self.attempt_limit,
                     self.best_epsilon,
+                    self.commutation,
                 ),
             )?
             .into_py_any(py)

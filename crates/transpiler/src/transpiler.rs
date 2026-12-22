@@ -464,6 +464,7 @@ pub fn get_sabre_heuristic(target: &Target) -> Result<sabre::Heuristic> {
         None,
         target.num_qubits.map(|x| (x * 10) as usize),
         1e-10,
+        None,
     )
     .with_basic(1.0, sabre::SetScaling::Constant)
     .with_lookahead(
