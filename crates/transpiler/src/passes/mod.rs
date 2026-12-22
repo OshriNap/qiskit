@@ -49,6 +49,7 @@ mod remove_identity_equiv;
 pub mod sabre;
 mod schedule_analysis;
 mod split_2q_unitaries;
+mod star_tree_prerouting;
 mod substitute_pi4_rotations;
 mod synthesize_rz_rotations;
 mod two_qubit_peephole;
@@ -103,6 +104,7 @@ pub use schedule_analysis::asap_schedule_analysis::{
 };
 pub use schedule_analysis::scheduling_mod;
 pub use split_2q_unitaries::{run_split_2q_unitaries, split_2q_unitaries_mod};
+pub use star_tree_prerouting::{run_star_tree_prerouting, star_tree_prerouting_mod};
 pub use substitute_pi4_rotations::{run_substitute_pi4_rotations, substitute_pi4_rotations_mod};
 pub use synthesize_rz_rotations::{py_run_synthesize_rz_rotations, synthesize_rz_rotations_mod};
 pub use two_qubit_peephole::{

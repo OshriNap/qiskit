@@ -1,0 +1,8 @@
+---
+features_transpiler:
+  - |
+    Added :class:`.StarTreePreRouting`, an optional pass that rewrites a star of
+    :class:`.CXGate` instructions that share one qubit as a tree of CX gates that fits the
+    coupling graph of a :class:`.Target`. The layout stage can then place the star without
+    swaps, at the cost of up to twice as many CX gates. Run it before layout, for example in
+    the ``pre_init`` stage of a preset pass manager, and without an initial layout.

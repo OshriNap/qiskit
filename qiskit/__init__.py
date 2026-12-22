@@ -124,6 +124,7 @@ sys.modules["qiskit._accelerate.synthesis.qft"] = _accelerate.synthesis.qft
 sys.modules["qiskit._accelerate.synthesis.uc_gate"] = _accelerate.synthesis.uc_gate
 sys.modules["qiskit._accelerate.synthesis.diagonal"] = _accelerate.synthesis.diagonal
 sys.modules["qiskit._accelerate.split_2q_unitaries"] = _accelerate.split_2q_unitaries
+sys.modules["qiskit._accelerate.star_tree_prerouting"] = _accelerate.star_tree_prerouting
 sys.modules["qiskit._accelerate.gate_direction"] = _accelerate.gate_direction
 sys.modules["qiskit._accelerate.instruction_duration_check"] = (
     _accelerate.instruction_duration_check

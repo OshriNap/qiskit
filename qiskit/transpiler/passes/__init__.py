@@ -47,6 +47,7 @@ Routing
    LookaheadSwap
    SabreSwap
    StarPreRouting
+   StarTreePreRouting
 
 Basis Change
 ============

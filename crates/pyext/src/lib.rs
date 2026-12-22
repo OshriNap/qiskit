@@ -69,9 +69,9 @@ mod _accelerate {
             instruction_duration_check_mod, inverse_cancellation_mod, litinski_transformation_mod,
             optimize_1q_gates_decomposition_mod, optimize_clifford_t_mod,
             remove_diagonal_gates_before_measure_mod, remove_identity_equiv_mod, sabre::sabre,
-            scheduling_mod, split_2q_unitaries_mod, substitute_pi4_rotations_mod,
-            synthesize_rz_rotations_mod, two_qubit_peephole_mod, unitary_synthesis_mod,
-            unroll_3q_or_more_mod, vf2_layout_mod, wrap_angles_mod,
+            scheduling_mod, split_2q_unitaries_mod, star_tree_prerouting_mod,
+            substitute_pi4_rotations_mod, synthesize_rz_rotations_mod, two_qubit_peephole_mod,
+            unitary_synthesis_mod, unroll_3q_or_more_mod, vf2_layout_mod, wrap_angles_mod,
         },
         target::target,
     };
