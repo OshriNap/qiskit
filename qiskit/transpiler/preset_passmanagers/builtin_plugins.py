@@ -395,6 +395,7 @@ class SabreSwapPassManager(PassManagerStagePlugin):
                 heuristic="basic",
                 seed=seed_transpiler,
                 trials=trial_count,
+                commuting_trials=True,
             )
             return common.generate_routing_passmanager(
                 routing_pass,
@@ -410,6 +411,7 @@ class SabreSwapPassManager(PassManagerStagePlugin):
                 heuristic="decay",
                 seed=seed_transpiler,
                 trials=trial_count,
+                commuting_trials=True,
             )
             return common.generate_routing_passmanager(
                 routing_pass,
@@ -429,6 +431,7 @@ class SabreSwapPassManager(PassManagerStagePlugin):
                 heuristic="decay",
                 seed=seed_transpiler,
                 trials=trial_count,
+                commuting_trials=True,
             )
             return common.generate_routing_passmanager(
                 routing_pass,
@@ -446,6 +449,7 @@ class SabreSwapPassManager(PassManagerStagePlugin):
                 heuristic="decay",
                 seed=seed_transpiler,
                 trials=trial_count,
+                commuting_trials=True,
             )
             return common.generate_routing_passmanager(
                 routing_pass,
@@ -769,6 +773,7 @@ class DefaultLayoutPassManager(PassManagerStagePlugin):
                 seed=pass_manager_config.seed_transpiler,
                 swap_trials=trial_count,
                 layout_trials=trial_count,
+                commuting_trials=True,
                 skip_routing=pass_manager_config.routing_method not in (None, "default", "sabre"),
             )
             layout.append(
@@ -801,6 +806,7 @@ class DefaultLayoutPassManager(PassManagerStagePlugin):
                 seed=pass_manager_config.seed_transpiler,
                 swap_trials=trial_count,
                 layout_trials=trial_count,
+                commuting_trials=True,
                 skip_routing=pass_manager_config.routing_method not in (None, "default", "sabre"),
             )
             layout.append(
@@ -833,6 +839,7 @@ class DefaultLayoutPassManager(PassManagerStagePlugin):
                 seed=pass_manager_config.seed_transpiler,
                 swap_trials=trial_count,
                 layout_trials=trial_count,
+                commuting_trials=True,
                 skip_routing=pass_manager_config.routing_method not in (None, "default", "sabre"),
             )
             layout.append(
@@ -940,6 +947,7 @@ class SabreLayoutPassManager(PassManagerStagePlugin):
                 seed=pass_manager_config.seed_transpiler,
                 swap_trials=trial_count,
                 layout_trials=trial_count,
+                commuting_trials=True,
                 skip_routing=pass_manager_config.routing_method not in (None, "default", "sabre"),
             )
         elif optimization_level == 1:
@@ -951,6 +959,7 @@ class SabreLayoutPassManager(PassManagerStagePlugin):
                 seed=pass_manager_config.seed_transpiler,
                 swap_trials=trial_count,
                 layout_trials=trial_count,
+                commuting_trials=True,
                 skip_routing=pass_manager_config.routing_method not in (None, "default", "sabre"),
             )
         elif optimization_level == 2:
@@ -962,6 +971,7 @@ class SabreLayoutPassManager(PassManagerStagePlugin):
                 seed=pass_manager_config.seed_transpiler,
                 swap_trials=trial_count,
                 layout_trials=trial_count,
+                commuting_trials=True,
                 skip_routing=pass_manager_config.routing_method not in (None, "default", "sabre"),
             )
         elif optimization_level == 3:
@@ -973,6 +983,7 @@ class SabreLayoutPassManager(PassManagerStagePlugin):
                 seed=pass_manager_config.seed_transpiler,
                 swap_trials=trial_count,
                 layout_trials=trial_count,
+                commuting_trials=True,
                 skip_routing=pass_manager_config.routing_method not in (None, "default", "sabre"),
             )
         else:
