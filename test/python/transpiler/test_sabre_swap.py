@@ -21,13 +21,27 @@ import io
 import ddt
 import numpy.random
 
-from qiskit.circuit import Clbit, ControlFlowOp, Qubit
-from qiskit.circuit.library import CCXGate, HGate, Measure, SwapGate
+from qiskit.circuit import Clbit, ControlFlowOp, Gate, Parameter, Qubit
+from qiskit.circuit.library import (
+    Barrier,
+    CCXGate,
+    CXGate,
+    CZGate,
+    HGate,
+    Measure,
+    Reset,
+    RXXGate,
+    RZGate,
+    RZZGate,
+    SwapGate,
+    UnitaryGate,
+)
 from qiskit.circuit.classical import expr, types
 from qiskit.circuit.random import random_circuit
 from qiskit.compiler.transpiler import transpile
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.providers.fake_provider import GenericBackendV2
+from qiskit.quantum_info import Operator
 from qiskit.transpiler.passes import SabreSwap, CheckMap
 from qiskit.transpiler.passes.routing.sabre_swap import Heuristic, SetScaling
 from qiskit.transpiler import CouplingMap, Layout, PassManager, Target, TranspilerError
@@ -100,15 +114,28 @@ def looping_circuit(uphill_swaps=1, additional_local_minimum_gates=0):
     return qc
 
 
+# Gates on qubits 0 and 4 that commute with an `rzz` on qubits 0 and 1 after them, so that a
+# commuting trial can route that `rzz` first on a line.
+COMMUTING_PREFIXES = {
+    "rzz": [(RZZGate(0.1), [0, 4])],
+    "rz in the set": [(RZZGate(0.1), [0, 4]), (RZGate(0.3), [0])],
+    "unitary": [(UnitaryGate(Operator(RZZGate(0.1))), [0, 4])],
+    "same pair": [(CXGate(), [0, 4]), (CZGate(), [4, 0])],
+}
+
+
 @ddt.ddt
 class TestSabreSwap(QiskitTestCase):
     """Tests the SabreSwap pass."""
 
-    def test_sabre_swap_pickle(self):
+    @ddt.data(False, True)
+    def test_sabre_swap_pickle(self, commuting_trials):
         """Test the pass can be pickled."""
         coupling = CouplingMap.from_ring(5)
         target = Target.from_configuration(["u", "cx"], coupling_map=coupling)
-        sabre_swap = SabreSwap(target, "lookahead", seed=42, trials=1024)
+        sabre_swap = SabreSwap(
+            target, "lookahead", seed=42, trials=1024, commuting_trials=commuting_trials
+        )
         with io.BytesIO() as buf:
             pickle.dump(sabre_swap, buf)
             buf.seek(0)
@@ -134,14 +161,18 @@ class TestSabreSwap(QiskitTestCase):
         self.assertEqual(sabre_swap.heuristic, output.heuristic)
         self.assertEqual(sabre_swap.trials, output.trials)
         self.assertEqual(sabre_swap.fake_run, output.fake_run)
+        self.assertEqual(sabre_swap.commuting_trials, output.commuting_trials)
         after_result = output(test_circuit)
         self.assertEqual(before_result, after_result)
 
-    def test_sabre_swap_deepcopy(self):
+    @ddt.data(False, True)
+    def test_sabre_swap_deepcopy(self, commuting_trials):
         """Test the pass can be deepcopied."""
         coupling = CouplingMap.from_ring(5)
         target = Target.from_configuration(["u", "cx"], coupling_map=coupling)
-        sabre_swap = SabreSwap(target, "lookahead", seed=42, trials=1024)
+        sabre_swap = SabreSwap(
+            target, "lookahead", seed=42, trials=1024, commuting_trials=commuting_trials
+        )
         output = deepcopy(sabre_swap)
         self.assertIsInstance(output, SabreSwap)
         self.assertIsNone(output._routing_target)
@@ -161,10 +192,12 @@ class TestSabreSwap(QiskitTestCase):
         self.assertEqual(sabre_swap.heuristic, output.heuristic)
         self.assertEqual(sabre_swap.trials, output.trials)
         self.assertEqual(sabre_swap.fake_run, output.fake_run)
+        self.assertEqual(sabre_swap.commuting_trials, output.commuting_trials)
         after_result = output(test_circuit)
         self.assertEqual(before_result, after_result)
 
-    def test_trivial_case(self):
+    @ddt.data(False, True)
+    def test_trivial_case(self, commuting_trials):
         """Test that an already mapped circuit is unchanged.
                   ┌───┐┌───┐
         q_0: ──■──┤ H ├┤ X ├──■──
@@ -190,7 +223,7 @@ class TestSabreSwap(QiskitTestCase):
         qc.cx(4, 3)  # F
         qc.cx(0, 4)
 
-        passmanager = PassManager(SabreSwap(coupling, "basic"))
+        passmanager = PassManager(SabreSwap(coupling, "basic", commuting_trials=commuting_trials))
         new_qc = passmanager.run(qc)
 
         self.assertEqual(new_qc, qc)
@@ -238,6 +271,139 @@ class TestSabreSwap(QiskitTestCase):
         new_qc = passmanager.run(qc)
 
         self.assertEqual(new_qc, qc)
+
+    @ddt.data(*COMMUTING_PREFIXES)
+    def test_commuting_trials_reorder(self, prefix):
+        """Test that a commuting trial routes a gate that needs no swap before an earlier gate that
+        commutes with it and needs a swap."""
+        coupling = CouplingMap.from_line(5)
+        qc = QuantumCircuit(5)
+        for gate, qubits in COMMUTING_PREFIXES[prefix]:
+            qc.append(gate, qubits)
+        qc.rzz(0.2, 0, 1)
+        qc.ensure_physical()
+
+        written = SabreSwap(coupling, "decay", seed=0, trials=1)(qc)
+        commuting = SabreSwap(coupling, "decay", seed=0, trials=1, commuting_trials=True)(qc)
+        self.assertEqual(written.data[0].operation.name, "swap")
+        self.assertEqual(commuting.data[0], qc.data[-1])
+
+    @ddt.data(*COMMUTING_PREFIXES)
+    def test_commuting_trials_equivalent(self, prefix):
+        """Test that a commuting trial that reorders gates gives a mapped and equivalent circuit."""
+        coupling = CouplingMap.from_line(5)
+        qc = QuantumCircuit(5)
+        for gate, qubits in COMMUTING_PREFIXES[prefix]:
+            qc.append(gate, qubits)
+        qc.rzz(0.2, 0, 1)
+        qc.ensure_physical()
+
+        routed = SabreSwap(coupling, "decay", seed=0, trials=1, commuting_trials=True)(qc)
+        check_map = CheckMap(coupling)
+        check_map(routed)
+        self.assertTrue(check_map.property_set["is_swap_mapped"])
+        self.assertTrue(Operator.from_circuit(routed).equiv(Operator(qc)))
+
+    @ddt.data("unbound", "rxx", "flipped pair", "python gate", "h", "barrier", "measure", "reset")
+    def test_commuting_trials_keep_order(self, prefix):
+        """Test that a commuting trial does not route a gate before an earlier one on the same qubit
+        that it might not commute with, or that a non-commuting operation separates it from."""
+        prefixes = {
+            "unbound": [(RZZGate(Parameter("a")), [0, 4])],
+            "rxx": [(RXXGate(0.1), [0, 4])],
+            # The pair commutes with Z on qubit 0 only if the order of the qubits of `cx` is ignored.
+            "flipped pair": [(CZGate(), [0, 4]), (CXGate(), [4, 0])],
+            "python gate": [(Gate("python_gate", 2, []), [0, 4])],
+            "h": [(RZZGate(0.1), [0, 4]), (HGate(), [0])],
+            "barrier": [(RZZGate(0.1), [0, 4]), (Barrier(1), [0])],
+            "measure": [(RZZGate(0.1), [0, 4]), (Measure(), [0], [0])],
+            "reset": [(RZZGate(0.1), [0, 4]), (Reset(), [0])],
+        }
+        coupling = CouplingMap.from_line(5)
+        qc = QuantumCircuit(5, 1)
+        for instruction in prefixes[prefix]:
+            qc.append(*instruction)
+        qc.rzz(0.2, 0, 1)
+        qc.ensure_physical()
+
+        routed = SabreSwap(coupling, "basic", seed=0, trials=1, commuting_trials=True)(qc)
+        self.assertEqual(routed.data[0].operation.name, "swap")
+
+    def test_commuting_trials_set_size(self):
+        """Test that a commutation set has at most ``max_set_size`` nodes."""
+        coupling = CouplingMap.from_line(5)
+        qc = QuantumCircuit(5)
+        qc.rzz(0.1, 0, 4)
+        qc.rzz(0.2, 0, 3)
+        qc.rzz(0.3, 0, 1)
+        qc.ensure_physical()
+        heuristic = Heuristic(attempt_limit=50).with_basic(1.0, SetScaling.Constant)
+
+        # With two nodes per set, the last gate starts a new set, so it waits for the first two.
+        two = SabreSwap(coupling, heuristic.with_commutation(2, 1), seed=0, trials=1)(qc)
+        self.assertEqual(two.data[0].operation.name, "swap")
+        three = SabreSwap(coupling, heuristic.with_commutation(3, 1), seed=0, trials=1)(qc)
+        self.assertEqual(three.data[0], qc.data[-1])
+
+    @ddt.data(0, 1, 2)
+    def test_commuting_trials_route_waiting_nodes(self, lookahead_layers):
+        """Test that the ready nodes that wait behind another on the same qubit are all routed, with
+        any number of lookahead layers."""
+        coupling = CouplingMap.from_line(5)
+        qc = QuantumCircuit(5)
+        # All three are ready at the start, and only one of them fits in the front layer.
+        qc.rzz(0.1, 0, 3)
+        qc.rzz(0.2, 0, 4)
+        qc.rzz(0.3, 0, 2)
+        qc.rxx(0.4, 4, 1)
+        qc.ensure_physical()
+        heuristic = (
+            Heuristic(attempt_limit=50)
+            .with_basic(1.0, SetScaling.Constant)
+            .with_lookahead([0.5] * lookahead_layers, SetScaling.Constant)
+            .with_commutation(max_set_size=6, trial_period=1)
+        )
+        routed = SabreSwap(coupling, heuristic, seed=0, trials=1)(qc)
+        check_map = CheckMap(coupling)
+        check_map(routed)
+        self.assertTrue(check_map.property_set["is_swap_mapped"])
+        self.assertTrue(Operator.from_circuit(routed).equiv(Operator(qc)))
+
+    def test_commuting_trials_python_gate_in_parallel(self):
+        """Test that commuting trials that run in parallel route a circuit with a Python-defined
+        gate.  Building the commutation sets must not need the GIL, which the calling thread holds.
+        """
+        qc = QuantumCircuit(3)
+        qc.rzz(0.1, 0, 1)
+        qc.rzz(0.2, 0, 2)
+        qc.rzz(0.3, 1, 2)
+        qc.append(Gate("python_gate", 1, []), [0])
+        qc.ensure_physical()
+        coupling = CouplingMap.from_line(3)
+        routed = SabreSwap(coupling, "basic", seed=0, trials=2, commuting_trials=True)(qc)
+        check_map = CheckMap(coupling)
+        check_map(routed)
+        self.assertTrue(check_map.property_set["is_swap_mapped"])
+
+    def test_commutation_heuristic(self):
+        """Test the equality, repr and pickling of the commutation component of the heuristic."""
+        heuristic = Heuristic().with_commutation(max_set_size=4, trial_period=2)
+        self.assertEqual(heuristic, Heuristic().with_commutation(4, 2))
+        self.assertNotEqual(heuristic, Heuristic().with_commutation(4, 3))
+        self.assertNotEqual(heuristic, Heuristic())
+        self.assertIn("CommutationHeuristic(max_set_size=4, trial_period=2)", repr(heuristic))
+        self.assertEqual(pickle.loads(pickle.dumps(heuristic)), heuristic)
+        with self.assertRaises(ValueError):
+            Heuristic().with_commutation(max_set_size=0, trial_period=1)
+
+    def test_commuting_trials_with_heuristic_object(self):
+        """Test that ``commuting_trials`` cannot be turned on together with a ``Heuristic``
+        object."""
+        coupling = CouplingMap.from_line(2)
+        heuristic = Heuristic().with_basic(1.0, SetScaling.Constant)
+        with self.assertRaisesRegex(TranspilerError, "commuting_trials"):
+            SabreSwap(coupling, heuristic, commuting_trials=True)
+        self.assertFalse(SabreSwap(coupling, heuristic, commuting_trials=False).commuting_trials)
 
     def test_lookahead_mode(self):
         """Test lookahead mode's lookahead finds single SWAP gate.
@@ -309,7 +475,8 @@ class TestSabreSwap(QiskitTestCase):
         self.assertEqual(last_h.qubits, first_measure.qubits)
         self.assertNotEqual(last_h.qubits, second_measure.qubits)
 
-    def test_no_infinite_loop(self):
+    @ddt.data(False, True)
+    def test_no_infinite_loop(self, commuting_trials):
         """Test that the 'release value' mechanisms allow SabreSwap to make progress even on
         circuits that get stuck in a stable local minimum of the lookahead parameters."""
         # This is an approximation to the "lookahead" heuristic described by the original Sabre
@@ -322,7 +489,13 @@ class TestSabreSwap(QiskitTestCase):
             # The basic heuristic scaling by size is the problematic bit.
             .with_basic(1.0, SetScaling.Size).with_lookahead([0.5], SetScaling.Size)
         )
-        qc = looping_circuit(3, 1)
+        if commuting_trials:
+            heuristic = heuristic.with_commutation(max_set_size=6, trial_period=1)
+        qc = QuantumCircuit(17)
+        # This commutes with the first gates on qubits 0 and 1, so that a commuting trial routes
+        # commutation sets.  Either trial gets stuck after it.
+        qc.cz(0, 1)
+        qc.compose(looping_circuit(3, 1), inplace=True)
         qc.measure_all()
         coupling_map = CouplingMap.from_line(qc.num_qubits)
         routing_pass = PassManager(SabreSwap(coupling_map, heuristic))
@@ -355,8 +528,9 @@ class TestSabreSwap(QiskitTestCase):
         out_results = sim.run(routed, shots=4096).result().get_counts()
         self.assertEqual(set(in_results), set(out_results))
 
-    @ddt.data("basic", "lookahead", "decay")
-    def test_deterministic(self, heuristic):
+    @ddt.data(("basic", False), ("lookahead", False), ("decay", False), ("decay", True))
+    @ddt.unpack
+    def test_deterministic(self, heuristic, commuting_trials):
         """Test that the output of the SabreSwap pass is deterministic for a given random seed."""
         width = 40
 
@@ -369,8 +543,8 @@ class TestSabreSwap(QiskitTestCase):
         dag = circuit_to_dag(qc)
 
         coupling = CouplingMap.from_line(width)
-        pass_0 = SabreSwap(coupling, heuristic, seed=0, trials=1)
-        pass_1 = SabreSwap(coupling, heuristic, seed=1, trials=1)
+        pass_0 = SabreSwap(coupling, heuristic, seed=0, trials=1, commuting_trials=commuting_trials)
+        pass_1 = SabreSwap(coupling, heuristic, seed=1, trials=1, commuting_trials=commuting_trials)
         dag_0 = pass_0.run(dag)
         dag_1 = pass_1.run(dag)
 
@@ -1285,6 +1459,23 @@ class TestSabreSwapControlFlow(QiskitTestCase):
         efor_body.swap(2, 1)
         expected.for_loop((0,), None, efor_body, [3, 4, 5], [])
         self.assertEqual(cqc, expected)
+
+    def test_commuting_trials_with_block(self):
+        """Test that a commuting trial reorders the commuting gates around a control-flow block, and
+        routes a block that needs swaps."""
+        coupling = CouplingMap.from_line(5)
+        qc = QuantumCircuit(5, 1)
+        qc.rzz(0.1, 0, 4)
+        qc.rzz(0.2, 0, 1)
+        qc.measure(1, 0)
+        with qc.if_test((qc.clbits[0], True)):
+            qc.cx(0, 4)
+            qc.cx(1, 3)
+        routed = SabreSwap(coupling, "decay", seed=0, trials=1, commuting_trials=True)(qc)
+        self.assertEqual(routed.data[0].operation.name, "rzz")
+        check_map = CheckMap(coupling)
+        check_map(routed)
+        self.assertTrue(check_map.property_set["is_swap_mapped"])
 
     def test_if_no_else_restores_layout(self):
         """Test that an if block with no else branch restores the initial layout."""

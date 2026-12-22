@@ -1,0 +1,9 @@
+---
+features_transpiler:
+  - |
+    :class:`.SabreSwap` and :class:`.SabreLayout` have a new keyword argument ``commuting_trials``.
+    When it is ``True``, some of the routing trials, always including the first, route the
+    two-qubit gates that commute on a qubit in any order instead of the written one.  These trials
+    replace ordinary ones, so with few trials the result can have more swaps.  Gates inside
+    control-flow blocks, gates with unbound parameters and Python-defined gates keep their order.
+    The option is off by default.

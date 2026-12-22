@@ -109,6 +109,8 @@ class SabreLayout(TransformationPass):
         swap_trials=None,
         layout_trials=None,
         skip_routing=False,
+        *,
+        commuting_trials=False,
     ):
         """SabreLayout initializer.
 
@@ -118,9 +120,9 @@ class SabreLayout(TransformationPass):
                 If specified this pass operates as an :class:`~.AnalysisPass` and
                 will only populate the ``layout`` field in the property set and
                 the input dag is returned unmodified. This argument is mutually
-                exclusive with the ``swap_trials`` and the ``layout_trials``
-                arguments and if this is specified at the same time as either
-                argument an error will be raised.
+                exclusive with the ``swap_trials``, ``layout_trials`` and
+                ``commuting_trials`` arguments and if this is specified at the same
+                time as any of them an error will be raised.
             seed (int): seed for setting a random first trial layout.
             max_iterations (int): number of forward-backward iterations.
             swap_trials (int): The number of trials to run of
@@ -147,10 +149,16 @@ class SabreLayout(TransformationPass):
                 will be set in the property set. This is a tradeoff to run custom
                 routing with multiple layout trials, as using this option will cause
                 SabreLayout to run the routing stage internally but not use that result.
+            commuting_trials (bool): If ``True``, the routing after each layout trial can reorder
+                commuting gates, as with the ``commuting_trials`` argument of
+                :class:`~.SabreSwap`, so the chosen layout can also change.  The forward-backward
+                layout search routes the gates in the written order.  This option is mutually
+                exclusive with the ``routing_pass`` argument and an error will be raised if both
+                are used.
 
         Raises:
-            TranspilerError: If both ``routing_pass`` and ``swap_trials`` or
-            both ``routing_pass`` and ``layout_trials`` are specified
+            TranspilerError: If both ``routing_pass`` and any of ``swap_trials``,
+            ``layout_trials`` or ``commuting_trials`` are specified
         """
         super().__init__()
         if isinstance(coupling_map, Target) and not isinstance(coupling_map, _FakeTarget):
@@ -174,12 +182,17 @@ class SabreLayout(TransformationPass):
             raise TranspilerError(
                 "The 'routing_pass' argument cannot be set alongside 'swap_trials' or 'layout_trials'."
             )
+        if routing_pass is not None and commuting_trials:
+            raise TranspilerError(
+                "The 'routing_pass' argument cannot be set alongside 'commuting_trials'."
+            )
         self.routing_pass = routing_pass
         self.seed = seed
         self.max_iterations = max_iterations
         self.swap_trials = default_num_processes() if swap_trials is None else swap_trials
         self.layout_trials = default_num_processes() if layout_trials is None else layout_trials
         self.skip_routing = skip_routing
+        self.commuting_trials = commuting_trials
 
     @property
     def coupling_map(self):
@@ -271,6 +284,9 @@ class SabreLayout(TransformationPass):
             .with_lookahead([0.5 / self.target.num_qubits], SetScaling.Constant)
             .with_decay(0.001, 5)
         )
+        if self.commuting_trials:
+            # The same values as in `SabreSwap`, where they are explained.
+            heuristic = heuristic.with_commutation(6, 20)
         sabre_start = time.perf_counter()
         # If `skip_routing`, then `out_dag` and `final` are meaningless but well-typed.
         out_dag, initial, final = sabre_layout_and_routing(

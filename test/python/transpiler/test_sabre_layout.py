@@ -17,11 +17,17 @@ import unittest
 import math
 
 from qiskit import QuantumRegister, QuantumCircuit
-from qiskit.circuit import library as lib, Parameter
+from qiskit.circuit import library as lib, Gate, Parameter
 from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import efficient_su2, quantum_volume
 from qiskit.transpiler import CouplingMap, AnalysisPass, PassManager, Target, Layout
-from qiskit.transpiler.passes import SabreLayout, DenseLayout, Unroll3qOrMore, BasicSwap
+from qiskit.transpiler.passes import (
+    SabreLayout,
+    DenseLayout,
+    Unroll3qOrMore,
+    BasicSwap,
+    CheckMap,
+)
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.converters import circuit_to_dag
 from qiskit.compiler.transpiler import transpile
@@ -331,6 +337,41 @@ barrier q18585[5],q18585[2],q18585[8],q18585[3],q18585[6];
         partial = Layout(dict(zip(qc.qubits, [1, 5])))
         with self.assertRaisesRegex(TranspilerError, "out-of-range physical qubits"):
             pass_(qc, property_set={"sabre_starting_layouts": [partial]})
+
+    def test_commuting_trials(self):
+        """Test that the routing in the layout trials can reorder commuting gates."""
+        qc = QuantumCircuit(4)
+        for other in (3, 2, 1, 3, 2):
+            qc.rzz(0.1 * other, 0, other)
+        coupling = CouplingMap.from_line(4)
+        routed = SabreLayout(
+            coupling, seed=0, swap_trials=2, layout_trials=2, commuting_trials=True
+        )(qc)
+        # On a line, qubit 0 has two neighbors at a time, so the written order needs at least two
+        # swaps for any layout.  In another order, one swap is enough.
+        self.assertEqual(routed.count_ops()["swap"], 1)
+
+    def test_commuting_trials_python_gate_in_parallel(self):
+        """Test that layout trials that run in parallel with ``commuting_trials`` route a circuit
+        with a Python-defined gate."""
+        qc = QuantumCircuit(3)
+        qc.rzz(0.1, 0, 1)
+        qc.rzz(0.2, 0, 2)
+        qc.rzz(0.3, 1, 2)
+        qc.append(Gate("python_gate", 1, []), [0])
+        coupling = CouplingMap.from_line(3)
+        routed = SabreLayout(
+            coupling, seed=0, swap_trials=1, layout_trials=2, commuting_trials=True
+        )(qc)
+        check_map = CheckMap(coupling)
+        check_map(routed)
+        self.assertTrue(check_map.property_set["is_swap_mapped"])
+
+    def test_commuting_trials_with_routing_pass(self):
+        """Test that ``commuting_trials`` cannot be set with a routing pass."""
+        coupling = CouplingMap.from_line(4)
+        with self.assertRaisesRegex(TranspilerError, "commuting_trials"):
+            SabreLayout(coupling, routing_pass=BasicSwap(coupling), commuting_trials=True)
 
     @slow_test
     def test_release_valve_routes_multiple(self):
